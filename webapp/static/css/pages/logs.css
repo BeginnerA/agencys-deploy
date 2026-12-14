@@ -10,3 +10,20 @@
 .svc-log-content:hover{color:var(--primary)}
 #svcLogContextDrawer .drawer-body{padding:0}
 #svcLogCtxContent{margin:0;padding:var(--sp-4);font-size:var(--fs-12);line-height:1.6;background:var(--bg-2);border-radius:var(--r-ctl)}
+
+/* 服务器日志清理抽屉（复用主题 token） */
+.svc-cleanup-note{color:var(--text-2);font-size:var(--fs-12);line-height:1.7;margin-bottom:10px}
+.svc-cleanup-scope{margin-bottom:8px}
+.svc-cleanup-options{flex-wrap:wrap;gap:16px;color:var(--text-2);font-size:var(--fs-12)}
+.svc-cleanup-warn{margin:10px 0;padding:8px 12px;border:1px solid var(--warn-border,var(--border));
+  border-radius:var(--r-ctl);color:var(--warn,var(--text-2));background:var(--warn-bg,var(--bg-2));
+  font-size:var(--fs-12);line-height:1.6}
+.svc-cleanup-confirm{display:flex;gap:8px;align-items:center;margin:10px 0;color:var(--text-2);
+  font-size:var(--fs-12)}
+.svc-cleanup-settings{margin:12px 0;border-top:1px solid var(--border);padding-top:10px}
+.svc-cleanup-settings summary{cursor:pointer;color:var(--text-2);font-size:var(--fs-12);padding:4px 0}
+.svc-cleanup-settings .form-grid{margin-top:10px}
+.svc-cleanup-path{max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--text-2);font-size:var(--fs-12)}
+.svc-cleanup-warn-inline{color:var(--warning);font-size:var(--fs-12);line-height:1.5;
+  margin-top:2px;white-space:normal}

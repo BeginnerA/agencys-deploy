@@ -224,6 +224,7 @@ class LogCollector:
                     self._archive_and_cleanup()
                     self._fts_maintenance()  # 每日一次：FTS optimize + 空间回收
                     self._db_housekeeping()  # 快照轮转 + 审计按天清理
+                    self._server_log_cleanup()  # 服务器服务日志每日自动清理（默认关闭）
                     last_archive_check = now
             except Exception as e:
                 print(f"[log-collector] 采集周期异常: {e!r}", file=sys.stderr)
@@ -231,7 +232,6 @@ class LogCollector:
 
     def _db_housekeeping(self):
         """平台库自身维护：快照按 keep-N 轮转 + audit_logs 按天清理
-
         异常就地吞掉，不冒到主循环的 except：备份盘写不动只决定库长多快，
         不该带走整轮采集。时间戳照常被主循环推进，所以失败是每小时重试一次，
         不是每 30 秒刷一次异常。
@@ -241,6 +241,14 @@ class LogCollector:
             db_backup.housekeeping(self.db_path)
         except Exception as e:
             print(f"[log-collector] 平台库维护异常: {e!r}", file=sys.stderr)
+
+    def _server_log_cleanup(self):
+        """服务器服务日志每日自动清理（默认关闭；run_daily 已吞异常/同日守卫）"""
+        from .server_logs import run_daily
+        try:
+            run_daily(self.db_path, self.ssh_func)
+        except Exception as e:
+            print(f"[log-collector] 服务器日志清理失败: {e!r}", file=sys.stderr)
 
     def _collect_round(self):
         """单轮采集：全部启用监控的环境按「主机」聚合后去重采集

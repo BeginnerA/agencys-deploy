@@ -2564,6 +2564,99 @@ def _manage_log_storage(ctx, action="status", log_retention_days=None,
     raise ToolError("action 仅支持 status/settings/cleanup")
 
 
+# ---------- 服务器服务日志清理（仅 admin） ----------
+
+def _server_log_scope(ctx, project="", env="", service="", server=""):
+    """名称/ID → 作用域 ID；只做解析，不拼路径、不碰 SSH"""
+    db = ctx.db_path
+    proj = _resolve_project(db, project or "")
+    if not proj and service:
+        svc = _find_service(db, "", service)
+        proj = dbm.get_record(db, "projects", svc["project_id"])
+    if not proj:
+        raise ToolError("需要 project（或可唯一定位项目的 service）")
+    scope = {"project_id": proj["id"]}
+    if env:
+        env_obj = dbm.get_env_by_name(db, proj["id"], env)
+        if not env_obj:
+            raise ToolError(f"项目 {proj['code']} 下未找到环境「{env}」")
+        scope["env_id"] = env_obj["id"]
+    if service:
+        scope["service_id"] = _find_service(db, proj["code"], service)["id"]
+    if server:
+        if str(server).isdigit():
+            rec = dbm.get_record(db, "servers", int(server))
+            if not rec:
+                raise ToolError(f"服务器 ID 不存在: {server}")
+        else:
+            rows = dbm.list_records(db, "servers", "host=?", (str(server),))
+            if not rows:
+                raise ToolError(f"未找到服务器「{server}」（支持 host 或 ID）")
+            rec = rows[0]
+        scope["server_id"] = rec["id"]
+    if not (scope.get("env_id") or scope.get("service_id")
+            or scope.get("server_id")):
+        raise ToolError("至少提供环境、服务或服务器之一，避免误清整个项目")
+    return scope
+
+
+def _manage_server_logs(ctx, action=None, project="", env="", service="",
+                        server="", plan_hash="", scan_hash="", confirm=False,
+                        confirm_journal_scope=False, include_container=None,
+                        include_journal=None, **settings) -> dict:
+    """服务器服务日志清理（仅 admin，与 Web 日志中心同等效力）：
+    scan 预览（返回 plan_hash）/ cleanup 执行（必须 plan_hash + confirm；
+    journal 需 confirm_journal_scope）/ settings 读写设置。全部委托服务层。"""
+    from webapp import server_logs as sl
+    _require_admin(ctx, "服务器日志清理")
+    db = ctx.db_path
+    if action not in ("scan", "cleanup", "settings"):
+        raise ToolError("action 仅支持 scan/cleanup/settings")
+
+    if action == "settings":
+        internal = sorted(k for k in settings if k in sl._INTERNAL_SETTINGS)
+        if internal:
+            raise ToolError(f"{', '.join(internal)} 为内部字段，仅由系统写入")
+        patch = {k: v for k, v in settings.items()
+                 if k in sl.SETTINGS_RULES}
+        try:
+            if patch:
+                sl.save_settings(db, patch)
+                dbm.create_audit(db, ctx.user_id, ctx.username,
+                                 "agent_update_server_log_settings",
+                                 "server_logs", 0,
+                                 {"settings": sorted(patch.keys()),
+                                  "via": "agent"})
+            return {"ok": True, "updated": patch,
+                    "settings": sl.load_settings(db)}
+        except sl.ServerLogError as exc:
+            raise ToolError(exc.message)
+
+    scope = _server_log_scope(ctx, project, env, service, server)
+    options = {}
+    if include_container is not None:
+        options["include_container"] = include_container
+    if include_journal is not None:
+        options["include_journal"] = include_journal
+    try:
+        if action == "scan":
+            return sl.scan(db, scope, options=options or None,
+                           user_id=ctx.user_id, username=ctx.username,
+                           via="agent")
+        hash_value = plan_hash or scan_hash  # scan_hash 为历史兼容别名
+        if not hash_value:
+            raise ToolError("cleanup 需要 plan_hash（先 action=scan 预览）")
+        if not confirm:
+            raise ToolError("cleanup 需要 confirm=true")
+        return sl.cleanup(db, scope, hash_value, options=options or None,
+                          confirm=True,
+                          confirm_journal_scope=bool(confirm_journal_scope),
+                          user_id=ctx.user_id, username=ctx.username,
+                          via="agent")
+    except sl.ServerLogError as exc:
+        raise ToolError(exc.message)
+
+
 # ---------- 服务依赖拓扑管理（operator/admin） ----------
 
 def _manage_dependencies(ctx, action=None, project=None, dependency_id=None,
@@ -3327,6 +3420,24 @@ def build_tools() -> list:
               {"action": str_req, "log_retention_days": num_opt,
                "log_archive_days": num_opt},
               "write", _manage_log_storage),
+        _spec("manage_server_logs",
+              "服务器服务日志清理（仅 admin，与 Web 日志中心同等效力）："
+              "action=scan 先预览（返回 plan_hash）/ cleanup 执行（必须带 plan_hash 且 "
+              "confirm=true；journal 需 confirm_journal_scope=true）/ settings 读写设置。"
+              "只处理 clear_log_dir、容器 json-file、systemd journal；journal 为整机 vacuum，"
+              "默认关闭，不能按 unit 精确删除。",
+              {"action": str_req, "project": str_opt, "env": str_opt,
+               "service": str_opt, "server": str_opt,
+               "plan_hash": str_opt, "scan_hash": str_opt,
+               "confirm": bool_opt, "confirm_journal_scope": bool_opt,
+               "include_container": bool_opt, "include_journal": bool_opt,
+               "server_log_retention_days": num_opt, "server_log_max_file_mb": num_opt,
+               "server_log_include_container": bool_opt,
+               "server_log_include_journal": bool_opt,
+               "server_log_journal_max_age_days": num_opt,
+               "server_log_journal_max_size_mb": num_opt,
+               "server_log_auto_enabled": bool_opt},
+              "write", _manage_server_logs),
         _spec("manage_dependencies",
               "管理服务依赖关系（operator/admin，与 Web 拓扑页同等效力）："
               "source 依赖 target（发布顺序上 target 先发布）。action=list/"

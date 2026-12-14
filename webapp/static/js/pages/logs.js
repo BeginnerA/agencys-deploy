@@ -37,6 +37,9 @@
     import_config:'导入配置', export_config:'导出配置',
     deploy:'发布', rollback:'回滚', kill_task:'终止任务', delete_task:'删除任务',
     update_log_settings:'更新日志设置', manual_log_cleanup:'手动清理日志',
+    update_server_log_settings:'更新服务器日志清理设置',
+    server_log_scan:'扫描服务器服务日志', server_log_cleanup:'清理服务器服务日志',
+    auto_server_log_cleanup:'自动清理服务器服务日志',
   };
   const TARGET_CN = {user:'用户', project:'项目', service:'服务', environment:'环境',
                      server:'服务器', pipeline:'流水线', config:'配置', task:'任务'};
@@ -192,6 +195,7 @@
         <div class="panel">
           <div class="panel-title">服务日志
             <span style="flex:1"></span>
+            ${isAdmin() ? '<button class="btn sm ghost" id="svcLogServerCleanupBtn">🧹 服务器日志清理</button>' : ''}
             ${isAdmin() ? '<button class="btn sm ghost" id="svcLogSettingsBtn">⚙ 保留设置</button>' : ''}
           </div>
           <div class="flex gap-3" style="margin-bottom:12px;flex-wrap:wrap;align-items:center">
@@ -237,6 +241,13 @@
       };
       if (isAdmin()) {
         document.getElementById('svcLogSettingsBtn').onclick = () => openLogSettingsDrawer();
+        const cleanupBtn = document.getElementById('svcLogServerCleanupBtn');
+        if (cleanupBtn && window.serverLogCleanup) {
+          cleanupBtn.onclick = () => window.serverLogCleanup.open({
+            projects,
+            projectId: svcProjFilter !== 'all' ? Number(svcProjFilter) : undefined,
+          });
+        }
       }
       return;
     }

@@ -1089,6 +1089,28 @@ def find_active_task(db_path: str, project_id: int, type_: str, ref_id: int,
     return None
 
 
+def list_server_active_tasks(db_path: str, server_id: int) -> list:
+    """服务器绑定环境内的全部活动任务；整机级操作（如 journal vacuum）判定用"""
+    envs = list_server_envs(db_path, server_id)
+    if not envs:
+        return []
+    marks = ",".join("?" * len(_ACTIVE_TASK_STATUSES))
+    out = []
+    conn = get_conn(db_path)
+    try:
+        for env in envs:
+            rows = conn.execute(
+                f"SELECT id, project_id, type, ref_id, name, env, status "
+                f"FROM tasks WHERE project_id=? AND env=? "
+                f"AND status IN ({marks}) ORDER BY id",
+                (env["project_id"], env["name"],
+                 *_ACTIVE_TASK_STATUSES)).fetchall()
+            out.extend(dict(r) for r in rows)
+    finally:
+        conn.close()
+    return out
+
+
 def create_task(db_path: str, project_id: int, type_: str, ref_id: int, name: str,
                 env: str, version: str, previous_version: str, created_by: int,
                 extra: list = None, action: str = 'deploy') -> int:
