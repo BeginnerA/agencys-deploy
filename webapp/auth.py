@@ -105,11 +105,15 @@ def require_auth(f):
         token = auth[7:] if auth.startswith("Bearer ") else ""
         user = _load_user_from_token(token)
         if not user:
-            return jsonify({"error": "未登录或登录已过期"}), 401
+            return jsonify({"error": "未登录或登录已过期",
+                            "code": "unauthorized",
+                            "message": "未登录或登录已过期"}), 401
         # 首次登录强制改密（服务端强制）：仅放行 me 与改密接口
         if user["must_change_password"] and request.endpoint not in (
                 "auth.me", "auth.change_password"):
-            return jsonify({"error": "首次登录须修改密码"}), 403
+            return jsonify({"error": "首次登录须修改密码",
+                            "code": "password_change_required",
+                            "message": "首次登录须修改密码"}), 403
         g.user = user
         return f(*args, **kwargs)
     return wrapper
@@ -121,9 +125,12 @@ def require_role(*roles):
         def wrapper(*args, **kwargs):
             # 防御：漏写 @require_auth 时返回 401 而非 AttributeError 500
             if not getattr(g, "user", None):
-                return jsonify({"error": "未登录或登录已过期"}), 401
+                return jsonify({"error": "未登录或登录已过期",
+                                "code": "unauthorized",
+                                "message": "未登录或登录已过期"}), 401
             if g.user["role"] not in roles:
-                return jsonify({"error": "无权限"}), 403
+                return jsonify({"error": "无权限", "code": "forbidden",
+                                "message": "无权限"}), 403
             return f(*args, **kwargs)
         return wrapper
     return deco

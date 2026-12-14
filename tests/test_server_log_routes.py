@@ -80,8 +80,12 @@ class TestServerLogRoutes(unittest.TestCase):
             dbm.create_record(cls.db, "users", dict(
                 username=name, password_hash=generate_password_hash("pw12345"),
                 role=role, must_change_password=0, enabled=1, created_at=now))
+        dbm.create_record(cls.db, "users", dict(
+            username="first1", password_hash=generate_password_hash("pw12345"),
+            role="admin", must_change_password=1, enabled=1, created_at=now))
         cls.admin_token = cls._login("admin1")
         cls.op_token = cls._login("op1")
+        cls.first_token = cls._login("first1")
 
     @classmethod
     def _login(cls, name):
@@ -97,11 +101,27 @@ class TestServerLogRoutes(unittest.TestCase):
         return {"Authorization": f"Bearer {token or self.admin_token}"}
 
     def test_auth_and_role(self):
-        self.assertEqual(self.client.get(
-            "/api/logs/server-cleanup/targets?project_id=1").status_code, 401)
-        self.assertEqual(self.client.get(
+        resp = self.client.get(
+            "/api/logs/server-cleanup/targets?project_id=1")
+        self.assertEqual(resp.status_code, 401)
+        body = resp.get_json()
+        self.assertEqual(body["error"], "未登录或登录已过期")
+        self.assertEqual(body["code"], "unauthorized")
+        self.assertEqual(body["message"], "未登录或登录已过期")
+        resp = self.client.get(
             f"/api/logs/server-cleanup/targets?project_id={self.project_id}",
-            headers=self._h(self.op_token)).status_code, 403)
+            headers=self._h(self.op_token))
+        self.assertEqual(resp.status_code, 403)
+        body = resp.get_json()
+        self.assertEqual(body["error"], "无权限")
+        self.assertEqual(body["code"], "forbidden")
+        self.assertEqual(body["message"], "无权限")
+        resp = self.client.get("/api/projects", headers=self._h(self.first_token))
+        self.assertEqual(resp.status_code, 403)
+        body = resp.get_json()
+        self.assertEqual(body["error"], "首次登录须修改密码")
+        self.assertEqual(body["code"], "password_change_required")
+        self.assertEqual(body["message"], "首次登录须修改密码")
 
     def test_targets(self):
         resp = self.client.get(
@@ -202,7 +222,7 @@ class TestServerLogRoutes(unittest.TestCase):
         data = resp.get_json()
         self.assertTrue(data["dry_run"])
         self.assertTrue(data["plan_hash"].startswith("sha256:"))
-        self.assertEqual(data["summary"]["targets"], 3)
+        self.assertEqual(data["summary"]["targets"], 2)
         actions = [x["action"] for x in dbm.list_audit_logs(self.db, 50)]
         self.assertIn("server_log_scan", actions)
         detail = next(x["detail"] for x in dbm.list_audit_logs(self.db, 50)

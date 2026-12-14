@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -342,6 +343,31 @@ class ResourceKeyTest(unittest.TestCase):
         self.assertEqual(
             resource_locks.compose_lock_key("10.0.0.1", "//opt/app//compose.yml"),
             resource_locks.compose_lock_key("10.0.0.1", "/opt/app/compose.yml"))
+
+
+@unittest.skipUnless(os.name == "nt", "仅验证 Windows LockFileEx 错误码映射")
+class WindowsLockErrorTests(unittest.TestCase):
+    def _run(self, winerror, blocking):
+        kernel = mock.MagicMock()
+        kernel.LockFileEx.return_value = 0
+        with mock.patch("ctypes.WinDLL", return_value=kernel), \
+                mock.patch("msvcrt.get_osfhandle", return_value=1), \
+                mock.patch("ctypes.get_last_error", return_value=winerror):
+            resource_locks._lock_windows(1, False, blocking)
+
+    def test_33_and_167_are_busy_only_when_nonblocking(self):
+        for winerror in (33, 167):
+            with self.subTest(winerror=winerror):
+                with self.assertRaises(BlockingIOError):
+                    self._run(winerror, blocking=False)
+                with self.assertRaises(OSError) as ctx:
+                    self._run(winerror, blocking=True)
+                self.assertNotIsInstance(ctx.exception, BlockingIOError)
+
+    def test_other_errors_are_not_swallowed_as_busy(self):
+        with self.assertRaises(OSError) as ctx:
+            self._run(5, blocking=False)
+        self.assertNotIsInstance(ctx.exception, BlockingIOError)
 
 
 if __name__ == "__main__":

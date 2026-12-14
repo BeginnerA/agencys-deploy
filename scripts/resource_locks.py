@@ -22,30 +22,76 @@ def _lock_file(key, data_dir):
     return directory / f"{digest}.lock"
 
 
+class _FileLock:
+    """可显式 acquire/release 的进程间文件锁（阻塞或非阻塞）"""
+
+    def __init__(self, key, data_dir=None, shared=False):
+        self.key = key
+        self.data_dir = data_dir
+        self.shared = shared
+        self._fd = None
+
+    def acquire(self, blocking=True):
+        if self._fd is not None:
+            raise RuntimeError("resource lock already acquired")
+        lock_file = _lock_file(self.key, self.data_dir)
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            _lock_fd(fd, self.shared, blocking)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return self
+
+    def release(self):
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            if os.name == "nt":
+                _unlock_windows(fd)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+def _lock_fd(fd, shared, blocking):
+    if os.name == "nt":
+        _lock_windows(fd, shared, blocking)
+    else:
+        import fcntl
+        flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        if not blocking:
+            flags |= fcntl.LOCK_NB
+        fcntl.flock(fd, flags)
+
+
 @contextmanager
 def resource_lock(key, data_dir=None, shared=False):
     """跨进程共享/独占锁；锁文件常驻，避免删除时破坏 inode 一致性。"""
-    lock_file = _lock_file(key, data_dir)
-    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
-    locked = False
+    lock = _FileLock(key, data_dir=data_dir, shared=shared)
+    lock.acquire()
     try:
-        if os.name == "nt":
-            _lock_windows(fd, shared)
-        else:
-            import fcntl
-            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-        locked = True
         yield
     finally:
-        try:
-            if locked:
-                if os.name == "nt":
-                    _unlock_windows(fd)
-                else:
-                    import fcntl
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        lock.release()
+
+
+def try_resource_lock(key, data_dir=None, shared=False):
+    """非阻塞取锁；锁被其它进程占用时抛 BlockingIOError。"""
+    lock = _FileLock(key, data_dir=data_dir, shared=shared)
+    lock.acquire(blocking=False)
+    return lock
 
 
 class _Overlapped(ctypes.Structure):
@@ -56,7 +102,7 @@ class _Overlapped(ctypes.Structure):
                 ("hEvent", ctypes.c_void_p)]
 
 
-def _lock_windows(fd, shared):
+def _lock_windows(fd, shared, blocking=True):
     import msvcrt
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     lock = kernel32.LockFileEx
@@ -64,9 +110,16 @@ def _lock_windows(fd, shared):
                      ctypes.c_ulong, ctypes.c_ulong, ctypes.POINTER(_Overlapped)]
     lock.restype = ctypes.c_int
     overlapped = _Overlapped()
-    if not lock(msvcrt.get_osfhandle(fd), 0 if shared else 2, 0, 1, 0,
+    flags = (0 if shared else 2) | (0 if blocking else 1)
+    if not lock(msvcrt.get_osfhandle(fd), flags, 0, 1, 0,
                 ctypes.byref(overlapped)):
-        raise ctypes.WinError(ctypes.get_last_error())
+        err = ctypes.get_last_error()
+        # 非阻塞取锁被占用有两种 Windows 错误码：ERROR_LOCK_VIOLATION(33)
+        # 与同进程不同句柄重叠区触发的 ERROR_LOCK_FAILED(167)。只映射忙，
+        # 其他错误码仍原样上抛，避免把真实故障吞成 409。
+        if not blocking and err in (33, 167):
+            raise BlockingIOError(err, "resource lock is busy")
+        raise ctypes.WinError(err)
 
 
 def _unlock_windows(fd):

@@ -40,5 +40,6 @@ Thumbs.db
 # ---- 本地 git worktree ----
 .worktrees/
 
-# ---- Qoder 站点发布元数据（本地保留，不入库）----
+# ---- Qoder 站点发布文件与本地 .qoder/ 工作目录（均本地保留，不入库）----
 *.qoder.site
+.qoder/

@@ -20,11 +20,37 @@ import posixpath
 import re
 import shlex
 import sys
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from . import db as dbm
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent.parent / "scripts")
+# 与 deploy.py 使用同一查找顺序：必须优先取仓库 scripts 下的实现，避免环境里
+# 的同名旧模块抢占，出现「一套代码、两个默认锁目录」。
+while _SCRIPTS_DIR in sys.path:
+    sys.path.remove(_SCRIPTS_DIR)
+sys.path.insert(0, _SCRIPTS_DIR)
+import resource_locks as _resource_locks  # noqa: E402
+
+try:
+    try_resource_lock = _resource_locks.try_resource_lock
+except AttributeError as exc:
+    raise ImportError(
+        "服务器日志主机锁依赖不可用：resource_locks 缺少 try_resource_lock"
+        f"（实际加载 {getattr(_resource_locks, '__file__', '未知路径')}），"
+        f"请确认 {_SCRIPTS_DIR} 位于模块搜索路径最前") from exc
+if not callable(try_resource_lock):
+    raise ImportError("服务器日志主机锁依赖不可用：try_resource_lock 不可调用")
+
+_expected_lock_module = str(Path(_SCRIPTS_DIR, "resource_locks.py").resolve())
+_loaded_lock_module = str(Path(_resource_locks.__file__).resolve())
+if _loaded_lock_module != _expected_lock_module:
+    raise ImportError(
+        "服务器日志主机锁依赖路径不一致："
+        f"实际加载 {_loaded_lock_module}，期望 {_expected_lock_module}；"
+        "请检查 PYTHONPATH 中是否存在同名旧模块")
 
 # ---------- 设置 ----------
 
@@ -306,9 +332,22 @@ def _valid_remote_path(path: str) -> bool:
     return path.startswith("/")
 
 
+def _scan_warning(result: dict, message: str, root, blocking: bool):
+    """同时记录可阅读文案与结构化信号；阻断只看 blocking，不看文案。"""
+    result["warnings"].append(message)
+    result["warning_items"].append({
+        "message": message, "root": root, "blocking": bool(blocking)})
+
+
 def parse_host_dir_scan(raw: str) -> dict:
-    """解析 ROOT/FILE 行；坏行与含 | / 控制字符的路径跳过并记 warning"""
-    result = {"roots": [], "files": [], "errors": [], "warnings": []}
+    """解析 ROOT/FILE 行；坏行与含 | / 控制字符的路径跳过并记 warning
+
+    告警按当前 ROOT 归属，避免同主机另一个目录的坏行连坐；格式漂移类告警
+    带 blocking 标记，分类侧不再依赖中文文案前缀。
+    """
+    result = {"roots": [], "files": [], "errors": [], "warnings": [],
+              "warning_items": []}
+    current_root = None
     for line in (raw or "").splitlines():
         line = line.rstrip("\r")
         if not line:
@@ -321,36 +360,42 @@ def parse_host_dir_scan(raw: str) -> dict:
             continue
         if line.startswith("ROOT|"):
             parts = line.split("|")
+            requested = parts[1] if len(parts) > 1 else None
             if len(parts) < 4:
-                result["warnings"].append("ROOT 行字段不足")
+                _scan_warning(result, "ROOT 行字段不足", requested, True)
                 continue
-            requested, real, status = parts[1], parts[2], parts[3]
+            real, status = parts[2], parts[3]
             if not _valid_remote_path(real):
-                result["warnings"].append(f"忽略非法根路径: {requested}")
+                _scan_warning(result, f"忽略非法根路径: {requested}",
+                              requested, True)
                 continue
+            current_root = requested
             result["roots"].append({"requested": requested, "real": real,
                                     "ok": status == "ok"})
             continue
         if line.startswith("FILE|"):
             parts = line.split("|", 3)
             if len(parts) < 4:
-                result["warnings"].append("FILE 行字段不足")
+                _scan_warning(result, "FILE 行字段不足", current_root, True)
                 continue
             try:
                 mtime = int(float(parts[1]))
                 size = int(parts[2])
             except (TypeError, ValueError):
-                result["warnings"].append("FILE 行数值非法")
+                _scan_warning(result, "FILE 行数值非法", current_root, True)
                 continue
             path = parts[3]
             if not _valid_remote_path(path):
-                result["warnings"].append("忽略含非法字符的文件路径")
+                _scan_warning(result, "忽略含非法字符的文件路径",
+                              current_root, False)
                 continue
-            result["files"].append({"path": path, "mtime": mtime, "size": size})
+            result["files"].append({"path": path, "mtime": mtime, "size": size,
+                                    "root": current_root})
             continue
         # 未识别行不静默丢弃：格式漂移时会在这里显形，而不是表现为“0 个文件”。
         if len(result["warnings"]) < 20:
-            result["warnings"].append(f"无法识别的扫描输出: {line[:120]}")
+            _scan_warning(result, f"无法识别的扫描输出: {line[:120]}",
+                          current_root, True)
     return result
 
 
@@ -1008,7 +1053,7 @@ def resolve_targets(db_path: str, scope: dict, options: dict,
                         "service_name": svc["service_name"],
                         "image_name": svc.get("image_name") or "", **base})
 
-                if mode in modes:
+                if mode in modes and options.get("include_journal"):
                     try:
                         unit = _unit_name(svc, mode)
                     except Exception as e:
@@ -1018,12 +1063,12 @@ def resolve_targets(db_path: str, scope: dict, options: dict,
                     journal = add_target(entry, {
                         "id": f"journal:{entry['host']}:{entry['ssh_port']}",
                         "type": "journal", "units": [unit],
-                        "enabled": bool(options.get("include_journal")),
+                        "enabled": True,
                         "service_ids": [svc["id"]], "services": [svc_name],
                         "envs": [env["name"]], "status": "pending"})
                     journal["units"] = sorted(set(journal.get("units") or [])
                                               | {unit})
-                    if options.get("include_journal") and conflict:
+                    if conflict:
                         journal.update({
                             "status": "skipped",
                             "reason": "发布进行中，避免与 clear_log_dir 竞争",
@@ -1120,25 +1165,53 @@ def _merge_options(options, settings):
 
 # ---------- 主机锁 ----------
 
-_host_locks = {}
-_host_locks_guard = threading.Lock()
+class _HostLock:
+    """同一主机跨进程互斥；OS 在当前进程退出时自动释放文件锁"""
+
+    def __init__(self, host, port):
+        self.key = (f"server-log-host:{str(host).strip().lower()}:"
+                    f"{int(port or 22)}")
+        self._lock = None
+
+    def acquire(self, blocking=False):
+        if self._lock is not None:
+            return True
+        try:
+            self._lock = try_resource_lock(self.key)
+        except BlockingIOError:
+            return False
+        return True
+
+    def release(self):
+        if self._lock is not None:
+            self._lock.release()
+            self._lock = None
 
 
 def _lock_for(host, port):
-    with _host_locks_guard:
-        return _host_locks.setdefault((str(host), int(port or 22)),
-                                      threading.Lock())
+    return _HostLock(host, port)
+
+
+def _try_acquire_hosts(host_infos):
+    """按主机非阻塞取锁；任何异常都先释放已取得的锁再原样上抛"""
+    acquired = []
+    busy = []
+    try:
+        for info in host_infos:
+            lock = _lock_for(info["host"], info.get("ssh_port") or 22)
+            if lock.acquire(blocking=False):
+                acquired.append(lock)
+            else:
+                busy.append(info["host"])
+    except BaseException:
+        for lock in acquired:
+            lock.release()
+        raise
+    return acquired, busy
 
 
 def _acquire_hosts(host_infos):
-    acquired = []
-    busy = []
-    for info in host_infos:
-        lock = _lock_for(info["host"], info.get("ssh_port") or 22)
-        if lock.acquire(blocking=False):
-            acquired.append(lock)
-        else:
-            busy.append(info["host"])
+    acquired, busy = _try_acquire_hosts(host_infos)
     if busy:
         for lock in acquired:
             lock.release()
@@ -1161,10 +1234,20 @@ def _exec(ssh_exec, host, port, ssh_cfg, cmd, timeout):
 
 # ---------- 扫描主机 ----------
 
+def _path_under_root(path: str, real: str) -> bool:
+    """FILE 路径必须落在 ROOT realpath 之内（按词法归一，防 .. 绕过）"""
+    normalized = posixpath.normpath(path)
+    root = posixpath.normpath(real)
+    if normalized == root:
+        return True
+    prefix = "/" if root == "/" else root.rstrip("/") + "/"
+    return normalized.startswith(prefix)
+
+
 def _classify_host_dir_target(target, parsed, settings, now):
     root = (parsed["roots"] or [{}])[0]
-    warnings = list(parsed.get("warnings") or [])
-    target["warnings"] = warnings
+    warning_items = list(parsed.get("warning_items") or [])
+    target["warnings"] = [w["message"] for w in warning_items]
     target["status"] = "ok"
     if not root or not root.get("ok"):
         target["status"] = "error"
@@ -1176,9 +1259,15 @@ def _classify_host_dir_target(target, parsed, settings, now):
                        "truncate_files": 0, "kept_files": 0, "skipped": []})
         return target
     real = root["real"]
-    prefix = real.rstrip("/") + "/"
-    files = [f for f in parsed["files"]
-             if f["path"] == real or f["path"].startswith(prefix)]
+    root_files = [f for f in parsed["files"]
+                  if f.get("root") == target.get("path")]
+    outside = [f for f in root_files if not _path_under_root(f["path"], real)]
+    for f in outside:
+        message = f"FILE 路径不在 ROOT realpath 之下: {f['path']}"
+        warning_items.append({"message": message, "root": target.get("path"),
+                              "blocking": True})
+        target["warnings"].append(message)
+    files = [f for f in root_files if _path_under_root(f["path"], real)]
     files = [f for f in files if is_allowed_log_name(
         posixpath.basename(f["path"]))]
     newest = max(files, key=lambda f: f["mtime"])["path"] if files else ""
@@ -1203,12 +1292,13 @@ def _classify_host_dir_target(target, parsed, settings, now):
         "root_real": real,
         "errors": parsed["errors"],
     })
-    # 无法识别输出说明格式漂移，计数不可信；若仍判 ok，预览为 0 也会被真删。
-    bad = [w for w in warnings if w.startswith("无法识别的扫描输出")]
+    # 阻断只看解析器给出的结构化标记；文案变化不会让防护静默失效。
+    bad = [w for w in warning_items if w.get("blocking")]
     if bad:
         target["status"] = "error"
         target["errors"] = list(target.get("errors") or []) + [
-            {"path": target.get("path") or "", "message": w} for w in bad]
+            {"path": target.get("path") or "", "message": w["message"]}
+            for w in bad]
     return target
 
 
@@ -1234,20 +1324,27 @@ def _scan_one_host(host_info, options, settings, ssh_exec, now):
             raw = _exec(ssh_exec, host, port, ssh_cfg, cmd, _SCAN_TIMEOUT)
             parsed_all = parse_host_dir_scan(raw)
             for t in dir_targets:
-                # 按请求路径定位对应 ROOT
+                # 告警与 FILE 都按 ROOT 归属，一个目录的坏行不影响同主机
+                # 另一个目录的可执行性。
+                items = [w for w in parsed_all["warning_items"]
+                         if w.get("root") == t["path"]]
+                files = [f for f in parsed_all["files"]
+                         if f.get("root") == t["path"]]
                 root = next((r for r in parsed_all["roots"]
                              if r["requested"] == t["path"]), None)
                 if root is None:
                     err = next((e for e in parsed_all["errors"]
                                 if e["path"] == t["path"]), None)
-                    sub = {"roots": [], "files": parsed_all["files"], "errors":
+                    sub = {"roots": [], "files": files, "errors":
                            [err] if err else [],
-                           "warnings": parsed_all["warnings"]}
+                           "warnings": [w["message"] for w in items],
+                           "warning_items": items}
                 else:
-                    sub = {"roots": [root], "files": parsed_all["files"],
+                    sub = {"roots": [root], "files": files,
                            "errors": [e for e in parsed_all["errors"]
                                       if e["path"] == t["path"]],
-                           "warnings": parsed_all["warnings"]}
+                           "warnings": [w["message"] for w in items],
+                           "warning_items": items}
                 results[t["id"]] = _classify_host_dir_target(
                     dict(t), sub, settings, now)
 
@@ -1457,11 +1554,14 @@ def _build_scan_payload(scope, options, settings, targets, scanned):
 def audit_operation(db_path, user_id, username, action, scope, result,
                     via="web"):
     """写审计；scope 只放 ID，result 只放计数/host，绝不包含 SSH 凭据"""
+    hosts_list = result.get("hosts_list") or []
     detail = {
         "scope": {k: scope.get(k) for k in
                   ("project_id", "env_id", "service_id", "server_id")
                   if scope.get(k)},
-        "hosts": result.get("hosts_list") or [],
+        "hosts": hosts_list,
+        "hosts_count": result.get("hosts_count", len(hosts_list)),
+        # targets 与 skipped_targets 都是目标数；主机数看 hosts_count。
         "targets": result.get("targets", 0),
         "deleted_files": result.get("deleted_files", 0),
         "truncated_files": result.get("truncated_files", 0),
@@ -1832,14 +1932,7 @@ def run_daily(db_path: str, ssh_exec) -> dict:
         if not host_infos:
             return {"ran": False, "reason": "no_targets"}
 
-        acquired = []
-        busy = []
-        for h in host_infos:
-            lock = _lock_for(h["host"], h["ssh_port"])
-            if lock.acquire(blocking=False):
-                acquired.append(lock)
-            else:
-                busy.append(h["host"])
+        acquired, busy = _try_acquire_hosts(host_infos)
         run_hosts = [h for h in host_infos if h["host"] not in busy]
         scanned = {"hosts": []}
         executed = {"hosts": []}
@@ -1875,9 +1968,12 @@ def run_daily(db_path: str, ssh_exec) -> dict:
         audit_operation(db_path, 0, "system", "auto_server_log_cleanup",
                         {"project_id": 0},
                         dict(totals, hosts_list=result["hosts"],
-                             skipped=len(skipped_all),
+                             # hosts_count 是主机数；targets/skipped_targets
+                             # 都是已接管主机的目标数，避免同条审计混用单位。
+                             hosts_count=len(run_hosts),
+                             targets=total_targets,
                              skipped_targets=skipped_targets,
-                             targets=len(run_hosts)),
+                             skipped=len(skipped_all)),
                         via="system")
         if not processed:
             if not run_hosts:

@@ -1,4 +1,5 @@
 """服务器服务日志清理服务层单元测试（纯函数 + 编排，全部 mock SSH）"""
+import json
 import os
 import shutil
 import subprocess
@@ -7,11 +8,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-from webapp import db as dbm
-from webapp import server_logs as sl
+from webapp import db as dbm  # noqa: E402
+from webapp import server_logs as sl  # noqa: E402
 
 
 class Base(unittest.TestCase):
@@ -358,6 +361,20 @@ class CommandTests(unittest.TestCase):
         self.assertTrue(parsed["warnings"])
         self.assertTrue(any("无法识别" in w for w in parsed["warnings"]))
 
+    def test_blocking_signal_does_not_depend_on_warning_text(self):
+        """阻断看结构化 blocking 标记；文案改成任意字符串仍判 error"""
+        raw = ("ROOT|/data/app/logs|/data/app/logs|ok\n"
+               "FILE|not-a-number|1|/data/app/logs/bad.log\n")
+        parsed = sl.parse_host_dir_scan(raw)
+        self.assertEqual(len(parsed["warning_items"]), 1)
+        self.assertTrue(parsed["warning_items"][0]["blocking"])
+        parsed["warning_items"][0]["message"] = "完全不同的任意文案"
+        target = sl._classify_host_dir_target(
+            {"path": "/data/app/logs"}, parsed,
+            dict(sl.SETTINGS_DEFAULTS), int(time.time()))
+        self.assertEqual(target["status"], "error")
+        self.assertIn("完全不同的任意文案", target["warnings"])
+
     def test_cleanup_parse(self):
         raw = ("ACT|delete|100|/d/a.log\nACT|truncate|20|/d/b.log\n"
                "ERR|/d/c.log|rm 失败\nDONE|1|1|120\n")
@@ -373,6 +390,45 @@ class CommandTests(unittest.TestCase):
         out = sl.parse_host_dir_cleanup("ACT|delete|100|/d/a.log\n")
         self.assertFalse(out["done"])
         self.assertTrue(any("DONE" in e["message"] for e in out["errors"]))
+
+
+class ResourceLocksWiringTests(unittest.TestCase):
+    def test_webapp_and_deploy_share_same_resource_locks_module(self):
+        import deploy
+        import resource_locks
+        self.assertIs(sl._resource_locks, sys.modules["resource_locks"])
+        self.assertIs(sl._resource_locks, resource_locks)
+        self.assertIs(deploy.resource_lock.__wrapped__.__globals__,
+                      resource_locks.__dict__)
+        self.assertIs(sl._resource_locks._lock_file, resource_locks._lock_file)
+
+    def test_stale_resource_locks_module_fails_with_explicit_error(self):
+        """同名旧模块无 try_resource_lock 时必须报明确中文错误，不静默降级"""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        fake_dir = os.path.join(tmp, "fake")
+        os.makedirs(fake_dir)
+        with open(os.path.join(fake_dir, "resource_locks.py"), "w",
+                  encoding="utf-8", newline="\n") as fh:
+            fh.write("MARKER = 'stale-copy'\n")
+        runner = os.path.join(tmp, "runner.py")
+        with open(runner, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(
+                "import sys\n"
+                "fake, repo = sys.argv[1:3]\n"
+                "sys.path.insert(0, fake)\n"
+                "import resource_locks\n"
+                "sys.path.insert(0, repo)\n"
+                "from webapp import server_logs\n"
+                "print('IMPORTED')\n")
+        env = dict(os.environ)
+        env["PLATFORM_DATA_DIR"] = os.path.join(tmp, "data")
+        proc = subprocess.run(
+            [sys.executable, runner, fake_dir, str(ROOT)],
+            capture_output=True, text=True, env=env, cwd=tmp)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout)
+        self.assertNotIn("IMPORTED", proc.stdout)
+        self.assertIn("resource_locks 缺少 try_resource_lock", proc.stderr)
 
 
 class DockerTests(unittest.TestCase):
@@ -648,7 +704,80 @@ class OrchestrationTests(Base):
         self.assertNotIn("rm -f", text)
         self.assertNotIn("truncate -s", text)
         self.assertNotIn("--vacuum", text)
-        self.assertEqual(preview["summary"]["targets"], 3)
+        self.assertEqual(preview["summary"]["targets"], 2)
+
+    def test_scan_without_journal_option_skips_journal_probe(self):
+        """include_journal=false 时不生成 journal 目标，也不发 journalctl 探测"""
+        fake = FakeSSH()
+        preview = sl.scan(self.db, self._scope(),
+                          {"include_container": False,
+                           "include_journal": False}, ssh_exec=fake)
+        self.assertFalse(any(t["type"] == "journal"
+                             for t in preview["hosts"][0]["targets"]))
+        self.assertFalse(any("journalctl" in c for c in fake.calls))
+
+    @unittest.skipUnless(shutil.which("bash"), "需要 bash 才能真实执行扫描命令")
+    def test_invalid_file_numbers_block_real_scan_and_cleanup(self):
+        """FILE 行数值非法属于格式漂移：真实扫描判 error，cleanup 不下发命令"""
+        bash = shutil.which("bash")
+        probe = subprocess.run(
+            [bash, "-c", "command -v find && command -v realpath"],
+            capture_output=True, text=True)
+        if probe.returncode != 0:
+            self.skipTest("缺少 find/realpath")
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        with open(os.path.join(root, "app.log"), "wb") as fh:
+            fh.write(b"x" * 100)
+        posix = subprocess.run(
+            [bash, "-c", 'cd "$1" && pwd -P', "sh", root],
+            capture_output=True, text=True, check=True).stdout.strip()
+        real_find = subprocess.run(
+            [bash, "-c", "command -v find"],
+            capture_output=True, text=True, check=True).stdout.strip()
+        bin_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, bin_dir, True)
+        wrapper = os.path.join(bin_dir, "find")
+        with open(wrapper, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\n" + real_find + ' "$@"\n'
+                     "echo 'FILE|not-a-number|100|'\"$PWD/phantom.log\"\n")
+        os.chmod(wrapper, 0o755)
+        bin_posix = subprocess.run(
+            [bash, "-c", 'cd "$1" && pwd -P', "sh", bin_dir],
+            capture_output=True, text=True, check=True).stdout.strip()
+        env = dict(os.environ)
+        env["PATH"] = bin_posix + ":" + env.get("PATH", "")
+        svc = dbm.create_record(self.db, "services", dict(
+            project_id=self.project_id, name="bad-number", image_name="bad",
+            service_name="bad-number", clear_log_dir=posix,
+            deploy_mode="container", runtime_config="{}", enabled=1))
+        scope = {"project_id": self.project_id, "service_id": svc}
+
+        class LocalBash:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, host, port, ssh_cfg, cmd, timeout=30):
+                self.calls.append(cmd)
+                proc = subprocess.run([bash, "-c", cmd], capture_output=True,
+                                      text=True, env=env)
+                return proc.stdout + proc.stderr
+
+        fake = LocalBash()
+        opts = {"include_container": False, "include_journal": False}
+        preview = sl.scan(self.db, scope, opts, ssh_exec=fake)
+        target = next(t for t in preview["hosts"][0]["targets"]
+                      if t["type"] == "host_dir")
+        self.assertEqual(target["status"], "error")
+        self.assertTrue(any("FILE 行数值非法" in w
+                            for w in target["warnings"]))
+        result = sl.cleanup(self.db, scope, preview["plan_hash"],
+                            options=opts, confirm=True, ssh_exec=fake)
+        run_target = next(t for t in result["hosts"][0]["targets"]
+                          if t["type"] == "host_dir")
+        self.assertEqual(run_target["status"], "error")
+        self.assertFalse(any("rm -f" in c for c in fake.calls))
+        self.assertFalse(any("truncate -s 0 --" in c for c in fake.calls))
 
     def test_cleanup_requires_confirm_and_hash(self):
         with self.assertRaises(sl.ServerLogError) as ctx:
@@ -717,6 +846,42 @@ class OrchestrationTests(Base):
                 sl.scan(self.db, self._scope(), ssh_exec=FakeSSH())
         finally:
             lock.release()
+
+    def test_acquire_hosts_releases_prior_locks_on_unexpected_error(self):
+        """取锁中途 OSError：已取得的主机锁必须释放，异常原样上抛"""
+        held = {"h1": False, "h2": False}
+        fail = {"on": True}
+
+        class FakeLock:
+            def __init__(self, host):
+                self.host = host
+
+            def acquire(self, blocking=False):
+                if self.host == "h2" and fail["on"]:
+                    raise OSError("锁子系统故障")
+                if held[self.host]:
+                    return False
+                held[self.host] = True
+                return True
+
+            def release(self):
+                held[self.host] = False
+
+        hosts = [{"host": "h1", "ssh_port": 22},
+                 {"host": "h2", "ssh_port": 22}]
+        with mock.patch.object(sl, "_lock_for",
+                               side_effect=lambda h, p: FakeLock(h)):
+            with self.assertRaises(OSError):
+                sl._acquire_hosts(hosts)
+            self.assertFalse(held["h1"], "h1 的锁泄漏了")
+            fail["on"] = False
+            locks = sl._acquire_hosts(hosts)
+        try:
+            self.assertTrue(held["h1"])
+            self.assertTrue(held["h2"])
+        finally:
+            for lock in locks:
+                lock.release()
 
     def test_ssh_failure_isolated(self):
         def boom(*a, **k):
@@ -846,6 +1011,96 @@ class OrchestrationTests(Base):
         self.assertFalse(any("rm -f" in c for c in fake.calls))
         self.assertFalse(any("truncate -s 0 --" in c for c in fake.calls))
 
+    def test_bad_root_does_not_block_clean_root_on_same_host(self):
+        """同主机两个目录：坏行只让对应目标 error，干净目录仍可清理"""
+        bad_dir = "/data/logs-bad"
+        clean_dir = "/data/logs-clean"
+        dbm.create_record(self.db, "services", dict(
+            project_id=self.project_id, name="bad-root", image_name="bad-root",
+            service_name="bad-root", clear_log_dir=bad_dir,
+            deploy_mode="container", runtime_config="{}", enabled=1))
+        dbm.create_record(self.db, "services", dict(
+            project_id=self.project_id, name="clean-root",
+            image_name="clean-root", service_name="clean-root",
+            clear_log_dir=clean_dir, deploy_mode="container",
+            runtime_config="{}", enabled=1))
+
+        class TwoRoots(FakeSSH):
+            def __call__(self, host, port, ssh_cfg, cmd, timeout=30):
+                if "mktemp" in cmd and "truncate -s 0 --" in cmd:
+                    self.calls.append(cmd)
+                    return ("ACT|delete|1000|x\n"
+                            "DONE|1|0|1000\n")
+                if cmd.startswith("r=") and "find -P" in cmd:
+                    self.calls.append(cmd)
+                    return (
+                        "ROOT|/data/docker/app-api/logs|"
+                        "/data/docker/app-api/logs|ok\n"
+                        f"FILE|{self.now - 10 * 86400}|1000|"
+                        "/data/docker/app-api/logs/old.log\n"
+                        f"ROOT|{bad_dir}|{bad_dir}|ok\n"
+                        "FILE|not-a-number|10|/data/logs-bad/bad.log\n"
+                        f"ROOT|{clean_dir}|{clean_dir}|ok\n"
+                        f"FILE|{self.now - 10 * 86400}|1000|"
+                        f"{clean_dir}/old.log\n"
+                        f"FILE|{self.now}|10|{clean_dir}/app.log\n")
+                return super().__call__(host, port, ssh_cfg, cmd, timeout)
+
+        fake = TwoRoots()
+        opts = {"include_container": False, "include_journal": False}
+        preview = sl.scan(self.db, self._scope(), opts, ssh_exec=fake)
+        by_path = {t["path"]: t for h in preview["hosts"]
+                   for t in h["targets"] if t["type"] == "host_dir"}
+        self.assertEqual(by_path[bad_dir]["status"], "error")
+        self.assertEqual(by_path[clean_dir]["status"], "ok")
+        result = sl.cleanup(self.db, self._scope(), preview["plan_hash"],
+                            options=opts, confirm=True, ssh_exec=fake)
+        run = {t["id"]: t for h in result["hosts"] for t in h["targets"]}
+        bad_target = next(t for t in run.values()
+                          if t.get("type") == "host_dir"
+                          and by_path[bad_dir]["id"] == t["id"])
+        clean_target = next(t for t in run.values()
+                            if t.get("type") == "host_dir"
+                            and by_path[clean_dir]["id"] == t["id"])
+        self.assertEqual(bad_target["status"], "error")
+        self.assertEqual(clean_target["status"], "ok", clean_target)
+        self.assertEqual(clean_target["deleted_files"], 1)
+        cleanup_cmds = [c for c in fake.calls
+                        if "mktemp" in c and "truncate -s 0 --" in c]
+        self.assertFalse(any(bad_dir in c for c in cleanup_cmds))
+
+    def test_tampered_root_realpath_blocks_execution(self):
+        """ROOT realpath 与 FILE 不同源：目标 error，cleanup 不发 rm/truncate"""
+        class Tampered(FakeSSH):
+            def __call__(self, host, port, ssh_cfg, cmd, timeout=30):
+                if "mktemp" in cmd and "truncate -s 0 --" in cmd:
+                    self.calls.append(cmd)
+                    return "DONE|1|0|1000\n"
+                if cmd.startswith("r=") and "find -P" in cmd:
+                    self.calls.append(cmd)
+                    return ("ROOT|/data/docker/app-api/logs|/data/other|ok\n"
+                            f"FILE|{self.now - 10 * 86400}|1000|"
+                            "/data/docker/app-api/logs/old.log\n")
+                return super().__call__(host, port, ssh_cfg, cmd, timeout)
+
+        fake = Tampered()
+        opts = {"include_container": False, "include_journal": False}
+        preview = sl.scan(self.db, self._scope(), opts, ssh_exec=fake)
+        target = next(t for t in preview["hosts"][0]["targets"]
+                      if t["type"] == "host_dir")
+        self.assertEqual(target["status"], "error")
+        self.assertTrue(any("不在 ROOT realpath 之下" in w
+                            for w in target["warnings"]))
+        result = sl.cleanup(self.db, self._scope(), preview["plan_hash"],
+                            options=opts, confirm=True, ssh_exec=fake)
+        run_target = next(t for t in result["hosts"][0]["targets"]
+                          if t["type"] == "host_dir")
+        self.assertEqual(run_target["status"], "error")
+        self.assertFalse(any("mktemp" in c for c in fake.calls
+                             if "truncate -s 0 --" in c))
+        self.assertFalse(any("rm -f" in c for c in fake.calls))
+        self.assertFalse(any("truncate -s 0 --" in c for c in fake.calls))
+
     def test_cleanup_missing_done_is_error(self):
         """P2-1：远端未返回 DONE 时目标状态必须是 error（不可当成功写日期）"""
         class NoDone(FakeSSH):
@@ -943,8 +1198,13 @@ class DailyTests(Base):
         self.assertNotEqual(
             sl.load_settings(self.db)["server_log_auto_last_date"],
             time.strftime("%Y-%m-%d", time.gmtime()))
-        detail = dbm.list_audit_logs(self.db, 1)[0]["detail"]
-        self.assertIn('"skipped_targets": 3', detail)
+        detail = json.loads(dbm.list_audit_logs(self.db, 1)[0]["detail"])
+        # hosts 保留主机名清单；hosts_count 是主机数；
+        # targets 与 skipped_targets 同为已接管主机的目标数。
+        self.assertEqual(detail["hosts"], ["10.0.0.8"])
+        self.assertEqual(detail["hosts_count"], 1)
+        self.assertEqual(detail["targets"], 2)
+        self.assertEqual(detail["targets"], detail["skipped_targets"])
 
     def test_daily_cross_project_shared_path_merges_single_target(self):
         """P1：每日清理跨项目共用目录须按目标合并，不能对同一目录清理两次"""

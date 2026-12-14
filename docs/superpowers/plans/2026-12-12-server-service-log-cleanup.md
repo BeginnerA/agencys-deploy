@@ -19,7 +19,7 @@
 - 宿主机目录只处理后缀白名单内的普通文件，跳过符号链接、当前写入文件、目录、设备文件、控制字符路径。
 - journal 清理是宿主机级 vacuum，不提供按 unit 精确删除；默认关闭，必须显式勾选并二次确认，UI 必须展示影响范围。
 - 默认 dry-run：扫描接口不产生任何变更；执行接口必须携带预览返回的 `plan_hash`，服务端重新解析目标并重新计算，不一致返回 409。
-- 单主机互斥：扫描与执行都按主机加非阻塞锁；任一主机忙返回 409，不产生部分执行。
+- 单主机互斥：扫描与执行都按主机加跨进程非阻塞锁；任一主机忙返回 409，不产生部分执行。
 - 权限全部 admin-only（含 Agent 工具）；不把 operator 纳入。理由：本功能可删除宿主机日志、可对整机 journal 做 vacuum，且无法按服务精确回滚；operator 的既有职责是发布/回滚，不含宿主机磁盘治理。
 - 所有扫描、执行、设置变更写审计；审计含操作人、环境、服务、主机、清理量；不写 SSH 密码、私钥、env 文件内容。
 - 不新增第三方依赖；不执行 `git add/commit/push/tag`；不连接真实服务器做开发验证。
@@ -41,7 +41,7 @@
 | 进程族/UNIT 口径统一由 `derive_unit_name` 派生 | `deploy_strategies/base.py:139-145`；`deploy_strategies/process_config.py:222-234` |
 | 采集器已按 `systemd:<unit>` 采集 journal | `webapp/log_collector.py:326-354`、`367-520` |
 | 容器日志采集走 `docker logs`，监控已有容器列表缓存 | `webapp/log_collector.py:367-520`；`webapp/monitor.py:285-358` |
-| 现有发布前清空日志目录的实现在 `deploy.py`，且命令未 quote | `deploy.py:746-759`（`find {log_dir} -type f -delete`） |
+| 现有发布前清空日志目录的实现在 `deploy.py`，路径已 `shlex.quote` | `deploy.py:746-759`（`find {shlex.quote(log_dir)} -type f -delete`） |
 | 服务表单/配置路由已支持 `clear_log_dir` | `webapp/routes/config_routes.py:269-295`；`webapp/static/js/pages/config/config-service-form.js:289-291` |
 | Agent 工具注册、admin 校验、审计 | `agent/tools.py:1274-1277`、`2453-2560`、`3321-3329`、`3423-3430` |
 | 日志页服务 Tab 与既有保留设置抽屉 | `webapp/static/js/pages/logs.js:193-212`、`425-538` |
@@ -52,10 +52,10 @@
 **核对结论与冲突：**
 
 1. **journal 不能按 unit 精确清理。** `journalctl` 的清理能力是整机归档文件的 `--vacuum-time/--vacuum-size`，不提供按 unit 删除。本计划按“宿主机级 vacuum + 默认关闭 + 影响范围提示”实现，不声称按单元清理。
-2. **现有 `deploy.py` 的 `clear_log_dir` 不能直接复用。** 它把配置路径直接插入 shell 且执行 `find -delete`（`deploy.py:755`），没有 realpath/白名单/当前文件保护。本功能另写安全实现；`deploy.py` 行为本次不改，作为后续独立加固项记录。
+2. **现有 `deploy.py` 的 `clear_log_dir` 不能直接复用。** 它执行 `find -delete` 且没有 realpath/白名单/当前文件保护；本功能另写安全实现，不复用。`deploy.py` 的该处已对路径整体 `shlex.quote`（保持既有 `find -delete` 行为，不改成递归删除）；其余未 quote 插值点不在本功能范围。
 3. **容器定位存在歧义。** Compose 容器可能带项目前缀/序号，服务名可能相同而镜像共用。优先用 `com.docker.compose.service` 标签或精确容器名；镜像匹配只在“没有标签/名称匹配且唯一”时使用；否则跳过并提示。
 4. **“当前写入文件”无统一可靠标记。** 采用“每个扫描根保留 mtime 最新文件 + 5 分钟活跃窗口保护 + 超阈值只截断”的保守策略；不删除当前文件。
-5. **单主机互斥锁是进程内锁。** 与现有 `_manual_cleanup_lock`（`webapp/log_collector.py:916`）一致；平台按单进程运行。若未来多 worker 部署，需要改用 DB 锁，本计划记录为限制。
+5. **单主机互斥是跨进程文件锁。** 复用 `scripts/resource_locks.py` 的 `flock` / `LockFileEx` 原语（进程退出自动释放），按主机键非阻塞取锁；Windows 下仅 `ERROR_LOCK_VIOLATION(33)` 与 `ERROR_LOCK_FAILED(167)` 归为忙，其他错误码原样上抛；忙返回 409 `host_busy`。webapp 与 `deploy.py` 使用同一模块对象（`scripts/` 置于 `sys.path` 最前，并校验 `try_resource_lock` 符号与文件路径），避免同名旧模块造成两套锁目录。测试把锁目录指向临时目录，不触碰仓库 `data/`。
 6. **`services.log_retention_days` / `log_collect_interval` 是历史列。** 仅见迁移（`webapp/db.py:544-547`），无业务消费；本功能不启用它们，统一用 `platform_settings.server_log_*`，避免与平台日志键混淆。
 7. **命名未冲突。** 仓库内未发现 `server_logs` 模块、`server_log_bp` 蓝图、`manage_server_logs` 工具或 `server_log_*` 设置键；新命名沿用既有 `log_*` 语义并加 `server_` 前缀。
 
@@ -207,8 +207,8 @@
   "generated_at": 1765500000,
   "settings": {"server_log_retention_days": 7, "...": "..."},
   "options": {"include_container": true, "include_journal": false},
-  "summary": {"targets": 4, "files": 120, "bytes": 734003200,
-              "reclaimable_bytes": 52428800, "skipped": 2},
+  "summary": {"targets": 2, "files": 21, "bytes": 629145600,
+              "reclaimable_bytes": 534773760, "skipped": 0},
   "hosts": [
     {
       "host": "10.0.0.8", "ssh_port": 22, "ssh_ok": true,
@@ -228,13 +228,7 @@
          "image": "registry/hqb-auth:1.2.3", "driver": "json-file",
          "log_path": "/var/lib/docker/containers/abc123/abc123-json.log",
          "bytes": 524288000, "reclaimable_bytes": 524288000,
-         "oldest_ts": 1765000000, "newest_ts": 1765500000},
-        {"id": "journal:10.0.0.8:22",
-         "type": "journal", "status": "disabled",
-         "enabled": false, "units": ["smartops-hqb-auth"],
-         "disk_usage_bytes": 2147483648,
-         "oldest_ts": 1764000000, "newest_ts": 1765500000,
-         "reason": "默认关闭：journal 清理为整机 vacuum，不能按 unit 精确删除"}
+         "oldest_ts": 1765000000, "newest_ts": 1765500000}
       ],
       "errors": []
     }
@@ -244,6 +238,10 @@
   ]
 }
 ```
+
+`include_journal=false` 时不生成 journal 目标，也不会执行 `journalctl --disk-usage` 探测；只有显式勾选后才出现整机 journal 目标。
+
+宿主机目录扫描解析遇到坏行（无法识别的输出、`FILE` 字段不足或 mtime/size 非数值）时，目标 `status=error` 并带 `warnings`；预览与执行共用该判定，执行阶段拒绝下发 `rm/truncate`。阻断信号由解析器结构化输出（`warning_items[].blocking`），不依赖告警文案前缀；告警按 ROOT/目标归属，同主机一个根目录坏行不会连坐另一个干净目录。`FILE` 路径必须位于对应 `ROOT` realpath 之下（词法归一后前缀校验）；`ROOT` 缺失、realpath 与输出不同源或 `FILE` 越界同样 `status=error` 并阻断，不下发任何 `rm -f`/`truncate -s 0 --`。
 
 ### 4.4 执行清理
 
@@ -272,13 +270,15 @@
 | HTTP | code | 场景 |
 | --- | --- | --- |
 | 400 | `bad_request` / `invalid_settings` / `scope_required` / `confirm_required` / `plan_hash_required` / `journal_confirmation_required` | 参数/设置/确认缺失 |
-| 401 | — | 未登录 |
+| 401 | `unauthorized` | 未登录/登录过期 |
 | 403 | `forbidden` | 非 admin |
 | 404 | `not_found` | 项目/环境/服务/服务器不存在或不属于范围 |
 | 409 | `host_busy` | 单主机锁占用 |
 | 409 | `plan_changed` | 目标或设置相对预览变化 |
 | 409 | `deploy_in_progress` | 目标服务/环境有活动发布任务 |
 | 500 | `internal_error` | 未预期异常（不泄露凭据） |
+
+鉴权层 401 与 403 响应统一包含 `error` / `code` / `message` 三个字段（`error` 保留既有文案以兼容前端，HTTP 状态码不变）：未登录/过期 `code=unauthorized`，首次登录未改密 `code=password_change_required`，角色不足 `code=forbidden`。前端 `api.js` 仍优先读取 `error` 并只按状态码分流，Agent 也只按 401/403 状态分流。
 
 错误体统一：
 
@@ -350,7 +350,7 @@ def _server_log_cleanup(self):
 2. 读 `server_log_auto_last_date`；等于 UTC 今日 → `{"ran": False, "reason": "already_today"}`。
 3. 解析全部启用项目/服务/环境/服务器目标；`ssh_func` 为空 → 跳过。
 4. 逐主机非阻塞加锁；忙的主机跳过并记录；其余执行 scan + cleanup（内部调用，不经过 HTTP）。
-5. 写审计 `auto_server_log_cleanup`，`user_id=0, username="system"`，detail 含 scope/hosts/实际清理量/失败项。
+5. 写审计 `auto_server_log_cleanup`，`user_id=0, username="system"`，detail 含 scope、`hosts`（主机名列表）、`hosts_count`（主机数）、`targets`/`skipped_targets`（均为目标数）、实际清理量与失败项；同条审计不混用主机数与目标数。
 6. 仅当至少一台主机成功时写 `server_log_auto_last_date`；全部失败则下一小时重试。任何异常在方法内吞掉，不冒泡到采集主循环。
 7. journal 只在 `include_journal=true` 时包含；自动执行也必须遵守整机影响，但无需人工二次确认（设置即授权），UI/文档必须写清。
 
@@ -454,7 +454,7 @@ def _server_log_cleanup(self):
 
 **Steps:**
 - [ ] 测试命令：每个 root 用 `shlex.quote`；包含 `realpath -e`、`find -P`、`-xdev`、`-type f`；不含 `-delete`、`rm -rf`、`rmdir`；root 为符号链接/不存在时输出 `ERR|` 不执行；后缀白名单在远端与本地一致。
-- [ ] 测试解析：`ROOT|path|ok`、`FILE|mtime|size|path`、`ACT|delete/truncate/keep/skip|...`、`DONE|deleted|truncated|freed`；坏行忽略；路径含 `|`/控制字符跳过并告警。
+- [ ] 测试解析：`ROOT|path|ok`、`FILE|mtime|size|path`、`ACT|delete/truncate/keep/skip|...`、`DONE|deleted|truncated|freed`；坏行/字段非法标记为阻断且不连坐同主机其他根；路径含 `|`/控制字符跳过并告警；`FILE` 越出 `ROOT` realpath 标记为阻断。
 - [ ] 测试清理：只对 `delete` 调 `rm -f --`，对 `truncate` 调 `truncate -s 0 --`；不删除目录；失败逐文件 `ERR`；`freed_bytes` 只统计成功动作。
 - [ ] 运行测试确认失败；实现；转绿。
 
@@ -636,10 +636,10 @@ def _server_log_cleanup(self):
 | journal vacuum 影响整机 | 其它服务/系统日志被删 | 默认关闭、显式勾选、二次确认、影响范围文案、审计；不声称按 unit |
 | 容器日志截断 | 极少数非 json-file/自定义驱动异常 | 只处理 `json-file`；`LogPath` 必须在 DockerRootDir/containers 内；truncate 保留 inode/fd；提示长期用 docker 日志轮转 |
 | SSH 权限不足 | 清理失败 | 逐主机/逐目标错误；不 sudo；不吞失败 |
-| 并发发布 `clear_log_dir` | 与部署删除竞争 | 目标有活动发布任务时 skip/409；记录 `deploy.py:755` 的未 quote 风险为后续加固项 |
+| 并发发布 `clear_log_dir` | 与部署删除竞争 | 目标有活动发布任务时 skip/409；`deploy.py` 的 `clear_log_dir` 已整体 `shlex.quote`；其余插值点另立工作包 |
 | 路径/命令注入 | 任意文件删除 | 路径只来自 DB/部署派生；realpath；根目录/符号链接拒绝；后缀白名单；`shlex.quote`；无前端路径 |
 | 容器匹配歧义 | 清到别的服务日志 | label/精确名优先；镜像仅唯一回退；歧义 skipped |
-| 进程内锁 | 多 worker 下互斥失效 | 当前单进程部署；文档记录限制；未来用 DB 锁 |
+| 主机锁错误映射 | 真实故障被误报为 409 | 仅非阻塞下 33/167 映射为忙，其他错误码原样上抛；跨进程 `flock`/`LockFileEx`，进程退出自动释放 |
 | 自动清理误开 | 每日删除 | 默认关闭；开启前必须手动预览；设置审计 |
 | 平台日志混淆 | 用户误以为清理了平台库 | UI/文档明确区分；不改平台清理实现 |
 
@@ -653,9 +653,9 @@ def _server_log_cleanup(self):
 
 ## 十一、假设与未决项
 
-- 假设平台按单进程运行（`webapp/app.py` 单 WSGI 进程），因此进程内主机锁足够；多 worker 需另立任务。
+- 主机互斥使用跨进程文件锁（`fcntl.flock` / Windows `LockFileEx`），不依赖单进程假设：同一主机键在多个 worker/进程间同样互斥，进程退出自动释放。webapp 与 `deploy.py` 共享同一 `resource_locks` 模块（`scripts/` 置于 `sys.path` 最前，并校验符号与文件路径）。
 - 假设目标机为 GNU coreutils + bash；缺失时安全失败，不降级。
 - 假设 `clear_log_dir` 是服务自身日志目录；共享目录按主机+路径去重，清理会影响共用该目录的所有服务（preview 显示 services 列表）。
 - 未决：是否为 `clear_log_dir` 在服务表单增加路径合法性即时校验。建议后续单独做，避免本次改动部署语义；本功能在扫描时拒绝非法路径并显示原因。
-- 未决：`deploy.py:755` 的未 quote/`find -delete` 是否修复。建议后续单独安全加固，本计划不混入。
+- 已收敛：`deploy.py` 的 `clear_log_dir` 路径已 `shlex.quote`；其余插值点（`version`/`previous_version`、`compose_path`、`image_name`、`remote_tmp_dir`、静态归档的 `rm -rf`/`mv`）仍待独立安全加固，本计划不混入。
 - 未决：是否需要“设备页跳到日志中心并预选主机”。默认不做；如做，仅传 `server_id` 查询参数，不复制抽屉。
