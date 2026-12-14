@@ -6,6 +6,7 @@ from pathlib import Path
 import yaml
 from flask import Blueprint, request, jsonify, current_app, g
 
+from deploy_safety import validate_version
 from .. import db as dbm
 from .. import alert_spec
 from ..auth import require_auth, require_role, audit
@@ -87,6 +88,11 @@ def create_schedule():
     env = body.get("env", "")
     version = body.get("version", "")
     previous_version = body.get("previous_version", "")
+    try:
+        version = validate_version(version, "版本号")
+        previous_version = validate_version(previous_version, "上一版本号")
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_version"}), 400
     extra = body.get("extra", [])
     if isinstance(extra, list):
         extra = json.dumps(extra, ensure_ascii=False)
@@ -140,6 +146,14 @@ def update_schedule(sid):
     for k in ("name", "env", "version", "previous_version", "cron_expr"):
         if k in body:
             fields[k] = body[k]
+    try:
+        if "version" in fields:
+            fields["version"] = validate_version(fields["version"], "版本号")
+        if "previous_version" in fields:
+            fields["previous_version"] = validate_version(
+                fields["previous_version"], "上一版本号")
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_version"}), 400
     # cron 表达式合法性校验（与 create_schedule 对齐）：非法表达式会导致
     # 调度器解析失败且不推进 next_run_at，计划静默停摆；更新时同时重算
     # next_run_at，保证新表达式立即生效（原实现只存表达式不重算）
@@ -208,6 +222,13 @@ def run_schedule(sid):
     rec = dbm.get_record(_db_path(), "deploy_schedules", sid)
     if not rec:
         return jsonify({"error": "计划不存在"}), 404
+    # 计划可能是历史脏数据（绕过创建入口写入）：执行前与创建入口同一校验，
+    # 非法版本直接 400，且不创建任务
+    try:
+        version = validate_version(rec.get("version"), "版本号")
+        previous_version = validate_version(rec.get("previous_version"), "上一版本号")
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_version"}), 400
     body = request.get_json(silent=True)
     force_window = isinstance(body, dict) and body.get("force_window") is True
     # 窗口检查：按计划的环境/服务完整作用域匹配
@@ -240,7 +261,7 @@ def run_schedule(sid):
             _db_path(), rec["project_id"],
             rec["ref_type"], rec["ref_id"],
             task_name, rec["env"],
-            rec["version"], rec["previous_version"],
+            version, previous_version,
             g.user["id"], extra=extra)
     except dbm.ActiveTaskConflict as exc:
         return task_busy_response(exc.conflict)
@@ -791,6 +812,10 @@ def webhook():
         return jsonify({"error": "project_id 必须为整数"}), 400
     if not service_name or not version:
         return jsonify({"error": "service 和 version 必填"}), 400
+    try:
+        version = validate_version(version, "版本号")
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_version"}), 400
     svc = dbm.get_service_by_name(_db_path(), project_id, service_name)
     if not svc:
         return jsonify({"error": "服务不存在"}), 404

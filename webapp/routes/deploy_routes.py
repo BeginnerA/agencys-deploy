@@ -1,6 +1,7 @@
 """发布任务路由：创建/列表/详情/日志/终止"""
 from flask import Blueprint, request, jsonify, current_app, g
 
+from deploy_safety import validate_version
 from .. import db as dbm
 from ..auth import require_auth, require_role, audit
 from ..task_manager import submit_task, tail_log, kill_task
@@ -93,6 +94,11 @@ def create_task():
         target = previous_version or version
         previous_version = target
         version = version or target
+    try:
+        version = validate_version(version, "版本号")
+        previous_version = validate_version(previous_version, "上一版本号")
+    except ValueError as exc:
+        return jsonify({"error": str(exc), "code": "invalid_version"}), 400
     extra = []
     if auto_version:
         extra.append("--auto-version")

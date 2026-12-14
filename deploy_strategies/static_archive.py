@@ -17,10 +17,12 @@
 非 semver；线上版本标记文件 {site_root}/.deploy_version 每次换入时写入。
 """
 import re
+import shlex
 import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
+from deploy_safety import validate_remote_path
 from .base import DeployStrategy, register
 from common import (log, as_number, load_yaml, default_servers_file,
                     merge_server_ssh, get_ssh_config)
@@ -41,18 +43,26 @@ class StaticArchiveStrategy(DeployStrategy):
     def __init__(self, deployer):
         super().__init__(deployer)
         proj = getattr(deployer, "proj_cfg", None) or {}
-        self.site_root = (proj.get("site_root") or "").rstrip("/")
+        self.site_root = (proj.get("site_root") or "").strip().rstrip("/")
         if not self.site_root:
             raise ValueError(
                 "deploy_mode=static_archive 必须配置 site_root"
                 "（1Panel 站点根，如 /data/1panel/www/sites/example.com/index）")
+        self.site_root = validate_remote_path(self.site_root, "site_root")
         self.parent = str(Path(self.site_root).parent.as_posix())
-        self.backup_dir = (proj.get("backup_dir") or f"{self.parent}/backup").rstrip("/")
+        backup_raw = (proj.get("backup_dir") or "").strip()
+        if backup_raw:
+            self.backup_dir = validate_remote_path(
+                backup_raw, "backup_dir").rstrip("/")
+        else:
+            self.backup_dir = f"{self.parent}/backup"
         self.entry_file = proj.get("entry_file") or "index.html"
         self.file_mode = proj.get("file_mode") or "0644"
         self.zip_prefix = proj.get("zip_prefix") or getattr(deployer, "project", "site")
-        self.tmp_dir = (getattr(deployer, "remote_tmp_dir", "/tmp/platform-deploy")
-                        or "/tmp/platform-deploy").rstrip("/")
+        tmp_raw = (getattr(deployer, "remote_tmp_dir", "/tmp/platform-deploy")
+                   or "/tmp/platform-deploy")
+        self.tmp_dir = validate_remote_path(
+            tmp_raw, "remote_tmp_dir").rstrip("/")
         project = getattr(deployer, "project", "site")
         self._staging = f"{self.parent}/.deploy_staging_{project}"
         self._prev = f"{self.parent}/.site_prev_{project}"
@@ -85,8 +95,9 @@ class StaticArchiveStrategy(DeployStrategy):
         server = deploy_mod.RemoteServer(first["ip"], ssh_cfg)
         try:
             try:
-                out = server.exec(f"cat {self.site_root}/.deploy_version 2>/dev/null",
-                                  timeout=15).strip()
+                out = server.exec(
+                    f"cat {shlex.quote(self.site_root + '/.deploy_version')} "
+                    f"2>/dev/null", timeout=15).strip()
                 if _DATE_VER_RE.match(out):
                     return out
             except Exception:
@@ -94,7 +105,8 @@ class StaticArchiveStrategy(DeployStrategy):
             # 兼容平台接入前的手工发布：backup 目录最新 {prefix}-{8位日期}.zip
             pattern = re.escape(self.zip_prefix) + r"-[0-9]{8}(?:-[0-9]+)?\.zip"
             out = server.exec(
-                f"ls -1t {self.backup_dir} 2>/dev/null | grep -Em 1 '{pattern}' || true",
+                f"ls -1t {shlex.quote(self.backup_dir)} 2>/dev/null | "
+                f"grep -Em 1 {shlex.quote(pattern)} || true",
                 timeout=15)
             m = re.search(r"(\d{8}(?:-\d+)?)", out or "")
             return m.group(1) if m else None
@@ -120,8 +132,10 @@ class StaticArchiveStrategy(DeployStrategy):
     def check(self, server):
         """预检（不改动任何站点数据）：unzip 可用、站点根已存在、backup/tmp 目录就绪"""
         server.exec("command -v unzip >/dev/null", timeout=15)
-        server.exec(f"test -d {self.site_root}", timeout=15)
-        server.exec(f"mkdir -p {self.backup_dir} {self.tmp_dir}", timeout=15)
+        server.exec(f"test -d {shlex.quote(self.site_root)}", timeout=15)
+        server.exec(
+            f"mkdir -p {shlex.quote(self.backup_dir)} {shlex.quote(self.tmp_dir)}",
+            timeout=15)
 
     def prepare(self, server):
         # 静态模式无登录类前置动作；目录准备工作在 check/transfer 内幂等完成
@@ -140,7 +154,8 @@ class StaticArchiveStrategy(DeployStrategy):
                 f"本地静态包不存在: {local_zip}（执行构建自动生成，或将 zip 手工放入 dist 目录）")
         remote = f"{self.tmp_dir}/{zip_name}"
         size = local_zip.stat().st_size
-        if server.try_exec(f"test {remote} -size {size}c", timeout=15):
+        if server.try_exec(
+                f"test {shlex.quote(remote)} -size {size}c", timeout=15):
             log(f"[{server.host}] 远端已有同尺寸静态包，跳过上传: {zip_name}")
             return True
         log(f"[{server.host}] 上传静态包 {zip_name}（{size / 1024 / 1024:.1f} MB）-> {remote}")
@@ -187,11 +202,15 @@ class StaticArchiveStrategy(DeployStrategy):
         find -maxdepth 2 -quit，因为 dist 内可能同时存在嵌套子应用的 index.html（如
         im_web/index.html），readdir 顺序下会误选深层目录而把子应用当成站点根换入。"""
         st = self._staging
-        server.exec(f"rm -rf {st} && mkdir -p {st} && unzip -q -o {remote_zip} -d {st}",
-                    timeout=300)
+        server.exec(
+            f"rm -rf {shlex.quote(st)} && mkdir -p {shlex.quote(st)} && "
+            f"unzip -q -o {shlex.quote(remote_zip)} -d {shlex.quote(st)}",
+            timeout=300)
         entry = server.exec(
-            f"if [ -f {st}/{self.entry_file} ]; then echo {st}; "
-            f"else d=$(find {st} -mindepth 2 -maxdepth 2 -name {self.entry_file} -print -quit); "
+            f"if [ -f {shlex.quote(st + '/' + self.entry_file)} ]; "
+            f"then echo {shlex.quote(st)}; "
+            f"else d=$(find {shlex.quote(st)} -mindepth 2 -maxdepth 2 "
+            f"-name {shlex.quote(self.entry_file)} -print -quit); "
             f"if [ -n \"$d\" ]; then dirname \"$d\"; else echo MISSING; fi; fi",
             timeout=60).strip()
         if not entry or entry == "MISSING":
@@ -207,17 +226,20 @@ class StaticArchiveStrategy(DeployStrategy):
         ver = self.d.version
         remote_zip = f"{self.tmp_dir}/{self.zip_name(ver)}"
         entry = self._extract_and_locate(server, remote_zip)
+        backup_target = f"{self.backup_dir}/{self.zip_name(ver)}"
+        version_file = f"{self.site_root}/.deploy_version"
         # 单条命令链：备份归档 + 换入（任一步失败即中断，.site_prev 保留供回滚）
         server.exec(
-            f"mv -f {remote_zip} {self.backup_dir}/{self.zip_name(ver)} && "
-            f"rm -rf {self._prev} && "
-            f"mv {self.site_root} {self._prev} && "
-            f"mv {entry} {self.site_root} && "
-            f"chown -R root:root {self.site_root} && "
-            f"find {self.site_root} -type d -exec chmod 0755 {{}} + && "
-            f"find {self.site_root} -type f -exec chmod {self.file_mode} {{}} + && "
-            f"echo {ver} > {self.site_root}/.deploy_version && "
-            f"rm -rf {self._staging}",
+            f"mv -f {shlex.quote(remote_zip)} {shlex.quote(backup_target)} && "
+            f"rm -rf {shlex.quote(self._prev)} && "
+            f"mv {shlex.quote(self.site_root)} {shlex.quote(self._prev)} && "
+            f"mv {shlex.quote(entry)} {shlex.quote(self.site_root)} && "
+            f"chown -R root:root {shlex.quote(self.site_root)} && "
+            f"find {shlex.quote(self.site_root)} -type d -exec chmod 0755 {{}} + && "
+            f"find {shlex.quote(self.site_root)} -type f "
+            f"-exec chmod {shlex.quote(self.file_mode)} {{}} + && "
+            f"echo {shlex.quote(ver)} > {shlex.quote(version_file)} && "
+            f"rm -rf {shlex.quote(self._staging)}",
             timeout=180)
         log(f"[{server.host}] 站点已切换至 {ver}（历代包: {self.backup_dir}）")
 
@@ -245,9 +267,11 @@ class StaticArchiveStrategy(DeployStrategy):
                 time.sleep(interval)
             raise RuntimeError(f"健康检查超时: {health_url}")
         # 无 HTTP 检查端点：校验换入的版本标记与入口文件确已就位
+        version_file = f"{self.site_root}/.deploy_version"
+        entry_path = f"{self.site_root}/{self.entry_file}"
         server.exec(
-            f"grep -qx '{self.d.version}' {self.site_root}/.deploy_version && "
-            f"test -f {self.site_root}/{self.entry_file}",
+            f"grep -qx {shlex.quote(self.d.version)} {shlex.quote(version_file)} && "
+            f"test -f {shlex.quote(entry_path)}",
             timeout=15)
         log(f"[{server.host}] 静态发布验证通过（.deploy_version={self.d.version}）")
 
@@ -259,29 +283,31 @@ class StaticArchiveStrategy(DeployStrategy):
             log(f"[{server.host}] 未指定回滚版本（--previous-version），跳过静态回滚，站点保持现状")
             return
         has_prev = server.exec(
-            f"if [ -d {self._prev} ]; then echo yes; else echo no; fi",
+            f"if [ -d {shlex.quote(self._prev)} ]; then echo yes; else echo no; fi",
             timeout=15).strip()
         if has_prev == "yes":
             # 快速路径：换入前的整目录快照仍在，破损版本移入暂存名后原位还原
             server.exec(
-                f"rm -rf {self._staging} && "
-                f"mv {self.site_root} {self._staging} && "
-                f"mv {self._prev} {self.site_root}",
+                f"rm -rf {shlex.quote(self._staging)} && "
+                f"mv {shlex.quote(self.site_root)} {shlex.quote(self._staging)} && "
+                f"mv {shlex.quote(self._prev)} {shlex.quote(self.site_root)}",
                 timeout=60)
             log(f"[{server.host}] 站点已从换入前快照整目录还原到 {ver}")
             return
         backup_zip = f"{self.backup_dir}/{self.zip_name(ver)}"
-        if not server.try_exec(f"test -f {backup_zip}", timeout=15):
+        if not server.try_exec(f"test -f {shlex.quote(backup_zip)}", timeout=15):
             log(f"[{server.host}] 无回滚源（.site_prev 快照与 {backup_zip} 均不存在），跳过回滚")
             return
         entry = self._extract_and_locate(server, backup_zip)
+        rbroken = f"{self.site_root}.rbroken"
+        version_file = f"{self.site_root}/.deploy_version"
         # 慢路径：历代包重解压换入（backup 内原包保留不删，可反复回滚）
         server.exec(
-            f"rm -rf {self.site_root}.rbroken && "
-            f"mv {self.site_root} {self.site_root}.rbroken && "
-            f"mv {entry} {self.site_root} && "
-            f"chown -R root:root {self.site_root} 2>/dev/null; "
-            f"echo {ver} > {self.site_root}/.deploy_version && "
-            f"rm -rf {self._staging} {self.site_root}.rbroken",
+            f"rm -rf {shlex.quote(rbroken)} && "
+            f"mv {shlex.quote(self.site_root)} {shlex.quote(rbroken)} && "
+            f"mv {shlex.quote(entry)} {shlex.quote(self.site_root)} && "
+            f"chown -R root:root {shlex.quote(self.site_root)} 2>/dev/null; "
+            f"echo {shlex.quote(ver)} > {shlex.quote(version_file)} && "
+            f"rm -rf {shlex.quote(self._staging)} {shlex.quote(rbroken)}",
             timeout=180)
         log(f"[{server.host}] 站点已从历代备份包重解压回滚到 {ver}")

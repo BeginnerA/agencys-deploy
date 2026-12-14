@@ -190,10 +190,10 @@ class TestPhases(unittest.TestCase):
         # 语义约定：换入开始前必须置位 container_modified（失败时编排层据此回滚）
         self.assertTrue(self.d.container_modified)
         joined = "\n".join(server.exec_calls)
-        self.assertIn("unzip -q -o /tmp/platform-deploy/达人端-20261012.zip", joined)
+        self.assertIn("unzip -q -o '/tmp/platform-deploy/达人端-20261012.zip'", joined)
         # 原子换入链：备份归档 → 快照旧目录 → 换入新目录 → 权限归一 → 版本标记
-        self.assertIn(f"mv -f /tmp/platform-deploy/达人端-20261012.zip "
-                      f"{SITE_PARENT}/backup/达人端-20261012.zip", joined)
+        self.assertIn(f"mv -f '/tmp/platform-deploy/达人端-20261012.zip' "
+                      f"'{SITE_PARENT}/backup/达人端-20261012.zip'", joined)
         self.assertIn(f"mv {SITE_ROOT} {SITE_PARENT}/.site_prev_creator-web", joined)
         self.assertIn(f"mv {entry_dir} {SITE_ROOT}", joined)
         self.assertIn("chmod 0644", joined)
@@ -226,7 +226,7 @@ class TestPhases(unittest.TestCase):
     def test_verify_falls_back_to_marker(self):
         server = FakeRemote()
         self.s.verify(server)  # 未配 health_url：远端标记校验，命令必须成功返回
-        self.assertIn("grep -qx '20261012'", server.exec_calls[0])
+        self.assertIn("grep -qx 20261012", server.exec_calls[0])
 
     def test_verify_http_success(self):
         self.d.proj_cfg["health_url"] = "https://example.com/"
@@ -277,7 +277,7 @@ class TestRollback(unittest.TestCase):
         })
         self.s.rollback(server)
         joined = "\n".join(server.exec_calls)
-        self.assertIn(f"unzip -q -o {SITE_PARENT}/backup/达人端-20261011.zip", joined)
+        self.assertIn(f"unzip -q -o '{SITE_PARENT}/backup/达人端-20261011.zip'", joined)
         self.assertIn(f"mv {entry_dir} {SITE_ROOT}", joined)
         self.assertIn("echo 20261011", joined)
 

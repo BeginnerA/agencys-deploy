@@ -1,0 +1,81 @@
+{
+  "container": {
+    "update_container": [
+      "docker pull registry.example.com/ns/app-api:1.0.29",
+      "docker compose -f /data/docker/docker-compose.yml stop app.api-1",
+      "docker compose -f /data/docker/docker-compose.yml rm -f app.api-1",
+      "docker compose -f /data/docker/docker-compose.yml up -d app.api-1"
+    ],
+    "rollback_container": [
+      "docker pull registry.example.com/ns/app-api:1.0.28",
+      "docker compose -f /data/docker/docker-compose.yml stop app.api-1",
+      "docker compose -f /data/docker/docker-compose.yml rm -f app.api-1",
+      "docker compose -f /data/docker/docker-compose.yml up -d app.api-1"
+    ],
+    "remove_orphan": [
+      "docker ps -a --filter 'name=^/app.api-1$' --format '{{.ID}}'",
+      "docker inspect abc123def456 --format '{{index .Config.Labels \"com.docker.compose.project\"}}'",
+      "docker rm -f abc123def456"
+    ],
+    "login": [
+      "test -f ~/.docker/config.json && python3 -c \"import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if any('registry.example.com' in k for k in d.get('auths',{})) else 1)\" ~/.docker/config.json 2>/dev/null",
+      "docker login registry.example.com -u robot --password-stdin"
+    ],
+    "transfer": [
+      "mkdir -p /tmp/platform-deploy",
+      "docker load -i /tmp/platform-deploy/app-api_1.0.29.tar.gz"
+    ],
+    "has_image": [
+      "docker image inspect registry.example.com/ns/app-api:1.0.29 >/dev/null 2>&1"
+    ],
+    "image_id": [
+      "docker image inspect registry.example.com/ns/app-api:1.0.29 --format '{{.Id}}'"
+    ]
+  },
+  "static": {
+    "check": [
+      "command -v unzip >/dev/null",
+      "test -d /data/1panel/www/sites/example.com/index",
+      "mkdir -p /data/1panel/www/sites/example.com/backup /tmp/platform-deploy"
+    ],
+    "transfer": [
+      "test /tmp/platform-deploy/达人端-20261012.zip -size 3c"
+    ],
+    "switch": [
+      "rm -rf /data/1panel/www/sites/example.com/.deploy_staging_app-api && mkdir -p /data/1panel/www/sites/example.com/.deploy_staging_app-api && unzip -q -o /tmp/platform-deploy/达人端-20261012.zip -d /data/1panel/www/sites/example.com/.deploy_staging_app-api",
+      "if [ -f /data/1panel/www/sites/example.com/.deploy_staging_app-api/index.html ]; then echo /data/1panel/www/sites/example.com/.deploy_staging_app-api; else d=$(find /data/1panel/www/sites/example.com/.deploy_staging_app-api -mindepth 2 -maxdepth 2 -name index.html -print -quit); if [ -n \"$d\" ]; then dirname \"$d\"; else echo MISSING; fi; fi",
+      "mv -f /tmp/platform-deploy/达人端-20261012.zip /data/1panel/www/sites/example.com/backup/达人端-20261012.zip && rm -rf /data/1panel/www/sites/example.com/.site_prev_app-api && mv /data/1panel/www/sites/example.com/index /data/1panel/www/sites/example.com/.site_prev_app-api && mv /data/1panel/www/sites/example.com/.deploy_staging_creator-web/dist /data/1panel/www/sites/example.com/index && chown -R root:root /data/1panel/www/sites/example.com/index && find /data/1panel/www/sites/example.com/index -type d -exec chmod 0755 {} + && find /data/1panel/www/sites/example.com/index -type f -exec chmod 0644 {} + && echo 20261012 > /data/1panel/www/sites/example.com/index/.deploy_version && rm -rf /data/1panel/www/sites/example.com/.deploy_staging_app-api"
+    ],
+    "verify": [
+      "grep -qx '20261012' /data/1panel/www/sites/example.com/index/.deploy_version && test -f /data/1panel/www/sites/example.com/index/index.html"
+    ],
+    "rollback": [
+      "if [ -d /data/1panel/www/sites/example.com/.site_prev_app-api ]; then echo yes; else echo no; fi",
+      "rm -rf /data/1panel/www/sites/example.com/.deploy_staging_app-api && mv /data/1panel/www/sites/example.com/index /data/1panel/www/sites/example.com/.deploy_staging_app-api && mv /data/1panel/www/sites/example.com/.site_prev_app-api /data/1panel/www/sites/example.com/index"
+    ],
+    "query": [
+      "cat /data/1panel/www/sites/example.com/index/.deploy_version 2>/dev/null",
+      "cat /data/1panel/www/sites/example.com/index/.deploy_version 2>/dev/null",
+      "ls -1t /data/1panel/www/sites/example.com/backup 2>/dev/null | grep -Em 1 '达人端-[0-9]{8}(?:-[0-9]+)?\\.zip' || true"
+    ]
+  },
+  "process": {
+    "transfer": [
+      "mkdir -p /opt/apps/app-api/releases/1.0.29",
+      "sha256sum /opt/apps/app-api/releases/1.0.29/app | awk '{print $1}'",
+      "sha256sum /opt/apps/app-api/releases/1.0.29/app | awk '{print $1}'",
+      "test -f /opt/apps/app-api/releases/1.0.29/app"
+    ]
+  },
+  "version_query": {
+    "query": [
+      "docker ps --filter 'name=^/app.api-1$' --format '{{.Image}}'"
+    ]
+  },
+  "health": {
+    "commands": [
+      "docker ps --filter 'name=^app.api-1$' --format '{{.Status}}'",
+      "docker logs --tail 100 app.api-1 2>&1"
+    ]
+  }
+}

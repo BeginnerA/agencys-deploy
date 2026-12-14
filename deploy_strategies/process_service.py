@@ -196,7 +196,7 @@ class ProcessServiceStrategy(DeployStrategy):
         remote_dir = f"{self.jars_dir}/{ver}"
         remote = f"{remote_dir}/{self.remote_entry()}"
         server.exec(f"mkdir -p {shlex.quote(remote_dir)}", timeout=15)
-        if server.try_exec(f"test -f {remote}", timeout=15):
+        if server.try_exec(f"test -f {shlex.quote(remote)}", timeout=15):
             current = server.exec(
                 f"sha256sum {shlex.quote(remote)} | awk '{{print $1}}'", timeout=60).strip()
             if current == local_sha:

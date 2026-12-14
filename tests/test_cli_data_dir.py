@@ -33,18 +33,20 @@ import deploy_pipeline
 class PlatformDbPathTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="cli_data_dir_"))
-        self._orig = os.environ.pop("PLATFORM_DATA_DIR", None)
 
     def tearDown(self):
-        if self._orig is None:
-            os.environ.pop("PLATFORM_DATA_DIR", None)
-        else:
-            os.environ["PLATFORM_DATA_DIR"] = self._orig
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_defaults_to_repo_data(self):
-        self.assertEqual(deploy.platform_db_path(),
-                         Path(__file__).resolve().parent.parent / "data" / "platform.db")
+        # 只在断言内移除环境变量：类级 pop 会让后续用例/锁目录解析看到
+        # "无 PLATFORM_DATA_DIR"，把锁文件写进仓库 data/locks/
+        saved = os.environ.pop("PLATFORM_DATA_DIR", None)
+        try:
+            self.assertEqual(deploy.platform_db_path(),
+                             Path(__file__).resolve().parent.parent / "data" / "platform.db")
+        finally:
+            if saved is not None:
+                os.environ["PLATFORM_DATA_DIR"] = saved
 
     def test_env_relocates_db_and_runtime_dir(self):
         os.environ["PLATFORM_DATA_DIR"] = str(self.tmp)

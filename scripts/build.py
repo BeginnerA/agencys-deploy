@@ -31,6 +31,12 @@ from common import (load_config, get_project_config, get_registry_auth,
 from resource_locks import (artifact_lock_key, module_lock, module_lock_plan,
                             repo_lock_key, resource_lock)
 
+# 仓库根加入 sys.path：`python scripts/build.py` 直接运行时也能导入共享校验
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+from deploy_safety import validate_version  # noqa: E402
+
 
 def _git_head(repo_path: Path) -> str:
     try:
@@ -977,6 +983,9 @@ def _run_python_steps(proj: dict, project_root: Path, version: str,
 
 def build_project(project_name: str, version: str, env: str = None,
                   lock_artifact: bool = True):
+    # 版本会进入本机 shell（前端 ${VERSION} 替换、构建命令/产物名）；在任何
+    # 配置读取、取锁与实际命令之前单点拦截，保证脏版本一次构建都不发起
+    validate_version(version, "版本号")
     config = load_config(env=env)
     proj = get_project_config(project_name)
     if lock_artifact:

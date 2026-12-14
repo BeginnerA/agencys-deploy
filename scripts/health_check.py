@@ -1,6 +1,7 @@
 """健康检查：HTTP 探活 + TCP 端口连通 + 远程容器运行/日志错误关键字检查"""
 import time
 import re
+import shlex
 import socket
 import argparse
 import requests
@@ -94,9 +95,10 @@ def check_container_running(host: str, service_name: str, ssh_cfg: dict) -> bool
     """检查容器是否处于运行状态（docker ps 显示 Up），用于未配置 health_url 时的退化检查"""
     client = get_ssh_client(host, ssh_cfg)
     try:
-        # 注意：str.format 会把 {{ 转义为 {，Go 模板双大括号必须写成四层 {{{{，
-        # 否则 docker --format 收到无效模板 {.Status} 会原样输出导致永远判为未运行
-        cmd = "docker ps --filter 'name=^{}$' --format '{{{{.Status}}}}'".format(service_name)
+        # 注意：Go 模板双大括号作为单个参数传递，不能直接拼进被单引号包裹的上下文
+        name_filter = "name=^" + service_name + "$"
+        cmd = (f"docker ps --filter {shlex.quote(name_filter)} "
+               f"--format {shlex.quote('{{.Status}}')}")
         stdin, stdout, stderr = client.exec_command(cmd, timeout=30)
         status = stdout.read().decode("utf-8", errors="ignore").strip()
         if status.startswith("Up"):
@@ -111,7 +113,7 @@ def check_container_logs(host: str, service_name: str, error_keywords: list, ssh
     """检查容器日志是否包含启动错误关键字"""
     client = get_ssh_client(host, ssh_cfg)
     try:
-        cmd = f"docker logs --tail {tail} {service_name} 2>&1"
+        cmd = f"docker logs --tail {int(tail)} {shlex.quote(service_name)} 2>&1"
         stdin, stdout, stderr = client.exec_command(cmd, timeout=30)
         logs = stdout.read().decode("utf-8", errors="ignore")
         for kw in error_keywords:

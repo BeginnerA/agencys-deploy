@@ -6,6 +6,8 @@ import sys
 import threading
 import time
 
+from deploy_safety import validate_version
+
 
 # 调度执行互斥锁名（多实例/多 worker 部署时保证同一时刻仅一个实例处理到期计划）
 _SCHEDULER_LOCK = "deploy_scheduler"
@@ -330,6 +332,10 @@ class DeployScheduler:
 
             # 创建任务
             try:
+                # 与手动执行入口同一校验：历史脏数据不得进入任务表
+                version = validate_version(sched.get("version"), "版本号")
+                previous_version = validate_version(
+                    sched.get("previous_version"), "上一版本号")
                 # extra 已由 db 层反序列化为 list；兼容历史双编码字符串
                 extra = sched.get("extra") or []
                 if isinstance(extra, str):
@@ -352,7 +358,7 @@ class DeployScheduler:
                     self._db_path, sched["project_id"],
                     sched["ref_type"], sched["ref_id"],
                     task_name, sched["env"],
-                    sched["version"], sched["previous_version"],
+                    version, previous_version,
                     sched["created_by"], extra=extra)
                 # 提交任务执行
                 from . import task_manager

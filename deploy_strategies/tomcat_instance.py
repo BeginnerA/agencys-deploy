@@ -23,7 +23,8 @@ def read_templates(server, tomcat_home: str) -> dict:
     result = {}
     for name in ("web.xml", "catalina.properties", "logging.properties"):
         raw = server.exec(
-            f"base64 -w0 {tomcat_home}/conf/{name} 2>/dev/null || true", timeout=15).strip()
+            f"base64 -w0 {shq(tomcat_home + '/conf/' + name)} 2>/dev/null || true",
+            timeout=15).strip()
         if raw:
             result[name] = base64.b64decode(raw).decode("utf-8", "replace")
     return result
@@ -31,7 +32,8 @@ def read_templates(server, tomcat_home: str) -> dict:
 
 def read_manifest(server, app_home: str) -> dict:
     raw = server.exec(
-        f"base64 -w0 {manifest_path(app_home)} 2>/dev/null || true", timeout=15).strip()
+        f"base64 -w0 {shq(manifest_path(app_home))} 2>/dev/null || true",
+        timeout=15).strip()
     if not raw:
         return {}
     try:

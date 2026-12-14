@@ -10,6 +10,7 @@ import time
 import re
 import json
 import argparse
+import shlex
 import tempfile
 import subprocess
 import threading
@@ -28,6 +29,7 @@ from snailjob_manager import backup_jobs, set_job_status, restore_jobs, clear_su
 from health_check import wait_for_healthy
 from notify import send_notify
 from deploy_strategies import create_strategy
+from deploy_safety import validate_remote_path, validate_version
 from resource_locks import (artifact_lock_key, compose_lock_key, resource_lock,
                             snailjob_lock_key)
 
@@ -119,7 +121,9 @@ def get_current_remote_version(project: str, config: dict, env: str = None) -> s
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     try:
         connect_ssh(client, first["ip"], ssh_cfg)
-        cmd = "docker ps --filter 'name=^/{}$' --format '{{{{.Image}}}}'".format(service_name)
+        name_filter = "name=^/" + service_name + "$"
+        cmd = (f"docker ps --filter {shlex.quote(name_filter)} "
+               f"--format {shlex.quote('{{.Image}}')}")
         stdin, stdout, stderr = client.exec_command(cmd, timeout=30)
         image = stdout.read().decode("utf-8", errors="ignore").strip()
         rc = stdout.channel.recv_exit_status()
@@ -487,12 +491,15 @@ class RemoteServer:
 
     def has_image(self, image: str) -> bool:
         """检查服务器本地是否已存在该镜像"""
-        return self.try_exec(f"docker image inspect {image} >/dev/null 2>&1", timeout=15)
+        return self.try_exec(
+            f"docker image inspect {shlex.quote(image)} >/dev/null 2>&1", timeout=15)
 
     def image_id(self, image: str) -> str:
         """查询远端镜像 ID（sha256:...）；镜像不存在返回 None"""
         try:
-            out = self.exec(f"docker image inspect {image} --format '{{{{.Id}}}}'", timeout=15)
+            out = self.exec(
+                f"docker image inspect {shlex.quote(image)} "
+                f"--format {shlex.quote('{{.Id}}')}", timeout=15)
             return out.strip() or None
         except Exception:
             return None
@@ -533,14 +540,13 @@ class Deployer:
 
     def __init__(self, project: str, version: str, previous_version: str = None, config: dict = None, env: str = None, canary: bool = False):
         self.project = project
-        self.version = version
-        self.previous_version = previous_version
+        self.version = validate_version(version, "版本号")
+        self.previous_version = validate_version(previous_version, "上一版本号")
         self.config = config
         self.env = env
         self.canary = canary
         self.proj_cfg = get_project_config(project)
         self.ssh_cfg = get_ssh_config(config)
-        self.nacos = NacosClient(env=env)
         self.compose_path = config["deploy"]["docker_compose_path"]
         self.registry_mode = get_registry_mode(config)
         self.registry_host = config["registry"]["host"]
@@ -553,7 +559,18 @@ class Deployer:
         self.dist_dir = Path(deploy_cfg.get("dist_dir", "dist"))
         if not self.dist_dir.is_absolute():
             self.dist_dir = Path(__file__).resolve().parent / self.dist_dir
-        self.remote_tmp_dir = deploy_cfg.get("remote_tmp_dir", "/tmp/platform-deploy")
+        self.remote_tmp_dir = validate_remote_path(
+            deploy_cfg.get("remote_tmp_dir", "/tmp/platform-deploy"),
+            "deploy.remote_tmp_dir")
+        clear_log_dir = (self.proj_cfg.get("clear_log_dir") or "").strip()
+        if clear_log_dir:
+            validate_remote_path(clear_log_dir, "clear_log_dir")
+        deploy_mode = self.proj_cfg.get("deploy_mode", "container")
+        if deploy_mode == "container":
+            validate_remote_path(self.compose_path, "docker_compose_path")
+        # Nacos 客户端初始化依赖配置完整性；放在路径/版本校验之后，
+        # 避免配置缺失时用 AttributeError 抢在安全校验前报错
+        self.nacos = NacosClient(env=env)
         # 并行上传通道数（1-8）与镜像包压缩级别（1-9）；0/空串等非法值回退类默认
         cfg_streams = as_number(deploy_cfg.get("upload_streams"), self.upload_streams)
         self.upload_streams = max(1, min(int(cfg_streams) or self.upload_streams, 8))
@@ -705,20 +722,26 @@ class Deployer:
         if self.registry_mode == "direct":
             self.ensure_image_ready(server)
         else:
-            server.exec(f"docker pull {self.full_image}", timeout=120)
+            server.exec(f"docker pull {shlex.quote(self.full_image)}", timeout=120)
         # 镜像就绪后容器已可替换，标记为已修改
         self.target_modified = True
         with resource_lock(compose_lock_key(server.host, self.compose_path)):
             # 停止并删除旧容器
-            server.exec(f"docker compose -f {self.compose_path} stop {self.service_name}", timeout=60)
-            server.exec(f"docker compose -f {self.compose_path} rm -f {self.service_name}", timeout=30)
+            server.exec(
+                f"docker compose -f {shlex.quote(self.compose_path)} "
+                f"stop {shlex.quote(self.service_name)}", timeout=60)
+            server.exec(
+                f"docker compose -f {shlex.quote(self.compose_path)} "
+                f"rm -f {shlex.quote(self.service_name)}", timeout=30)
             # 手动部署迁移场景：compose 够不着无标签的游离同名容器，up 前检测清理
             self.remove_orphan_container(server)
             # 清空宿主机旧应用日志（可选，配置 clear_log_dir 时生效；失败仅告警）
             self.clear_project_logs(server)
             # 修改 docker-compose.yml 并启动
             server.update_compose_image(self.compose_path, self.service_name, self.full_image)
-            server.exec(f"docker compose -f {self.compose_path} up -d {self.service_name}", timeout=120)
+            server.exec(
+                f"docker compose -f {shlex.quote(self.compose_path)} "
+                f"up -d {shlex.quote(self.service_name)}", timeout=120)
 
     def remove_orphan_container(self, server: RemoteServer):
         """compose rm 后清理游离同名容器（手动 docker run 遗留，无 compose 项目标签）
@@ -727,20 +750,24 @@ class Deployer:
         compose stop/rm 按标签定位不到，up -d 因容器名冲突失败。按标签分流：
         无标签 → 游离旧容器直接清理；有标签 → 属于其它 compose 项目，报错交人工。
         """
+        name_filter = "name=^/" + self.service_name + "$"
         out = (server.exec(
-            f"docker ps -a --filter 'name=^/{self.service_name}$' --format '{{{{.ID}}}}'",
+            f"docker ps -a --filter {shlex.quote(name_filter)} "
+            f"--format {shlex.quote('{{.ID}}')}",
             timeout=30) or "").strip()
         if not out:
             return
         for cid in out.split():
+            labels_fmt = '{{index .Config.Labels "com.docker.compose.project"}}'
             proj = (server.exec(
-                f"docker inspect {cid} --format '{{{{index .Config.Labels \"com.docker.compose.project\"}}}}'",
+                f"docker inspect {shlex.quote(cid)} --format "
+                f"{shlex.quote(labels_fmt)}",
                 timeout=30) or "").strip()
             if proj:
                 raise RuntimeError(
                     f"[{server.host}] 容器名 {self.service_name} 已被 compose 项目 {proj} 的容器 {cid} 占用，"
                     f"为避免误删其它服务请人工处理（docker rm -f {cid} 或调整 service_name）")
-            server.exec(f"docker rm -f {cid}", timeout=30)
+            server.exec(f"docker rm -f {shlex.quote(cid)}", timeout=30)
             log(f"[{server.host}] 已清理非 compose 管理的同名旧容器 {cid}（手动部署遗留）")
 
     def clear_project_logs(self, server: RemoteServer):
@@ -752,7 +779,9 @@ class Deployer:
         if not log_dir:
             log(f"[{server.host}] 未配置 clear_log_dir，跳过旧日志清空")
             return
-        cmd = f"if [ -d {log_dir} ]; then find {log_dir} -type f -delete; fi"
+        log_dir = validate_remote_path(log_dir, "clear_log_dir")
+        cmd = (f"if [ -d {shlex.quote(log_dir)} ]; then "
+               f"find {shlex.quote(log_dir)} -type f -delete; fi")
         if server.try_exec(cmd, timeout=60):
             log(f"[{server.host}] 旧应用日志已清空: {log_dir}")
         else:
@@ -766,13 +795,19 @@ class Deployer:
         if self.registry_mode == "direct":
             self.ensure_image_ready(server, version=self.previous_version)
         else:
-            server.exec(f"docker pull {self.prev_image}", timeout=120)
+            server.exec(f"docker pull {shlex.quote(self.prev_image)}", timeout=120)
         with resource_lock(compose_lock_key(server.host, self.compose_path)):
-            server.exec(f"docker compose -f {self.compose_path} stop {self.service_name}", timeout=60)
-            server.exec(f"docker compose -f {self.compose_path} rm -f {self.service_name}", timeout=30)
+            server.exec(
+                f"docker compose -f {shlex.quote(self.compose_path)} "
+                f"stop {shlex.quote(self.service_name)}", timeout=60)
+            server.exec(
+                f"docker compose -f {shlex.quote(self.compose_path)} "
+                f"rm -f {shlex.quote(self.service_name)}", timeout=30)
             self.remove_orphan_container(server)
             server.update_compose_image(self.compose_path, self.service_name, self.prev_image)
-            server.exec(f"docker compose -f {self.compose_path} up -d {self.service_name}", timeout=120)
+            server.exec(
+                f"docker compose -f {shlex.quote(self.compose_path)} "
+                f"up -d {shlex.quote(self.service_name)}", timeout=120)
 
     def ensure_docker_login(self, server: RemoteServer):
         """检查远程服务器 Docker 登录状态，未登录则自动登录（直传模式无需登录）"""
@@ -781,12 +816,15 @@ class Deployer:
         if server.host in self._docker_logged_in:
             return
         host = self.registry_host
-        # 检查 ~/.docker/config.json 中是否已有该仓库的认证信息
+        # 检查 ~/.docker/config.json 中是否已有该仓库的认证信息。
+        # host 作为 Python 字面量传给 -c，再由 shlex.quote 整体作为一个参数；
+        # 不把配置值直接拼进双引号程序文本（host 含引号/分号时会改变程序语义）。
+        check_prog = (
+            "import json,sys; d=json.load(open(sys.argv[1])); "
+            f"sys.exit(0 if any({host!r} in k for k in d.get('auths',{{}})) else 1)")
         check_cmd = (
             f"test -f ~/.docker/config.json && "
-            f"python3 -c \"import json,sys; d=json.load(open(sys.argv[1])); "
-            f"sys.exit(0 if any('{host}' in k for k in d.get('auths',{{}})) else 1)\" "
-            f"~/.docker/config.json 2>/dev/null"
+            f"python3 -c {shlex.quote(check_prog)} ~/.docker/config.json 2>/dev/null"
         )
         try:
             server.exec(check_cmd, timeout=10)
@@ -805,7 +843,8 @@ class Deployer:
         # 密码经 exec 的 stdin 通道传递（--password-stdin），shell 命令行/进程参数
         # 中均不出现密码（echo 拼接仍会短暂暴露于 ps，禁止使用）
         server.exec(
-            f"docker login {host} -u {username} --password-stdin",
+            f"docker login {shlex.quote(host)} -u {shlex.quote(username)} "
+            f"--password-stdin",
             timeout=30,
             stdin_data=password + "\n",
         )
@@ -905,11 +944,13 @@ class Deployer:
         local_tar, local_id, image = self._ensure_local_tar(version)
         tar_name = f"{self.image_name}_{version}.tar.gz"
         log(f"[{server.host}] 上传镜像包 {tar_name} 到 {self.remote_tmp_dir} ...")
-        server.exec(f"mkdir -p {self.remote_tmp_dir}", timeout=15)
+        server.exec(f"mkdir -p {shlex.quote(self.remote_tmp_dir)}", timeout=15)
         server.sftp_put_with_progress(str(local_tar), f"{self.remote_tmp_dir}/{tar_name}",
                                       label=tar_name, streams=self.upload_streams)
         log(f"[{server.host}] docker load {tar_name} ...")
-        server.exec(f"docker load -i {self.remote_tmp_dir}/{tar_name}", timeout=600)
+        server.exec(
+            f"docker load -i {shlex.quote(self.remote_tmp_dir + '/' + tar_name)}",
+            timeout=600)
         loaded_id = server.image_id(image)
         if local_id:
             if loaded_id != local_id:
