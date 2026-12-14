@@ -129,8 +129,67 @@
       + 'journal 清理默认关闭，必须勾选确认后才会执行。';
   }
 
-  function canRun(preview) {
-    return !!(preview && preview.plan_hash && preview.dry_run !== false);
+  function fmtDuration(seconds) {
+    let s = Math.max(0, Math.floor(Number(seconds) || 0));
+    const days = Math.floor(s / 86400);
+    s %= 86400;
+    const hours = Math.floor(s / 3600);
+    s %= 3600;
+    const minutes = Math.max(1, Math.floor(s / 60));
+    if (days > 0) return days + ' 天 ' + hours + ' 小时';
+    if (hours > 0) return hours + ' 小时 ' + minutes + ' 分钟';
+    return minutes + ' 分钟';
+  }
+
+  function oldestHostFileTs(preview) {
+    let oldest = 0;
+    ((preview && preview.hosts) || []).forEach(function (h) {
+      ((h && h.targets) || []).forEach(function (t) {
+        const ts = Number(t && t.oldest_ts) || 0;
+        if (t && t.type === 'host_dir' && t.status === 'ok' && ts > 0
+            && (!oldest || ts < oldest)) oldest = ts;
+      });
+    });
+    return oldest;
+  }
+
+  // 0 额度时说明「为什么现在不能清」，而不是只把按钮置灰
+  function noReclaimReason(preview) {
+    if (summarize(preview).reclaimable_bytes > 0) return '';
+    const st = (preview && preview.settings) || {};
+    const days = Number(st.server_log_retention_days) || 0;
+    const maxMb = Number(st.server_log_max_file_mb) || 0;
+    const oldest = oldestHostFileTs(preview);
+    const threshold = maxMb
+      ? '文件大小未达 ' + maxMb + ' MB 截断阈值'
+      : '文件大小未达截断阈值';
+    if (!oldest || !days) {
+      return '按当前保留策略暂无可清理文件：所选目标没有可清理的日志';
+    }
+    const expireAt = oldest + days * 86400;
+    const remain = expireAt - Math.floor(Date.now() / 1000);
+    if (remain > 0) {
+      return '按当前保留策略暂无可清理文件：最早文件 ' + fmtTs(oldest)
+        + '，将于 ' + fmtTs(expireAt) + ' 超过 ' + days + ' 天保留期（约 '
+        + fmtDuration(remain) + '后）；' + threshold + '。';
+    }
+    return '按当前保留策略暂无可清理文件：最早文件 ' + fmtTs(oldest)
+      + ' 已超过 ' + days + ' 天保留期，但为最新/活跃文件且' + threshold + '。';
+  }
+
+  function runBlockReason(preview, includeJournal) {
+    if (!preview || !preview.plan_hash || preview.dry_run === false) {
+      return '请先扫描预览';
+    }
+    if (includeJournal === undefined) {
+      includeJournal = !!(preview.options && preview.options.include_journal);
+    }
+    if (includeJournal) return '';
+    return noReclaimReason(preview);
+  }
+
+  function canRun(preview, includeJournal) {
+    return runBlockReason(preview, includeJournal) === '';
   }
 
   function scopeFromForm() {
@@ -164,6 +223,9 @@
     if (!projects.length) { toastError('请先创建项目'); return; }
     const projectId = Number(opts.projectId) || projects[0].id;
     let preview = null;
+    let summaryBase = '';
+    let running = false;
+    let busyLabel = '';
     let targetsData = null;
     let settings = null;
 
@@ -266,10 +328,24 @@
       }
     }
 
+    // 按钮可用性与摘要原因由同一判据驱动，避免只置灰不解释
+    function renderRunState() {
+      const journal = byId('slcIncludeJournal').checked;
+      const reason = preview ? runBlockReason(preview, journal) : '';
+      const journalLabel = byId('slcJournalConfirm').checked
+        ? '执行清理（含 journal）' : '执行清理';
+      byId('slcRun').disabled = running || !canRun(preview, journal);
+      byId('slcRun').textContent = running ? busyLabel : journalLabel;
+      if (summaryBase) {
+        byId('slcSummary').textContent = (!running && reason)
+          ? summaryBase + ' · ' + reason : summaryBase;
+      }
+    }
+
     function renderPreview(data) {
       preview = data;
       const sum = summarize(data);
-      byId('slcSummary').textContent = sum.text;
+      summaryBase = sum.text;
       const hasJournal = (data.hosts || []).some(function (h) {
         return (h.targets || []).some(function (t) { return t.type === 'journal'; });
       });
@@ -279,7 +355,7 @@
         + '<th>文件数</th><th>总大小</th><th>可清理</th><th>最旧</th><th>最新</th>'
         + '<th>状态</th></tr></thead><tbody>' + renderTargetRows(data)
         + '</tbody></table></div>';
-      byId('slcRun').disabled = !canRun(data);
+      renderRunState();
     }
 
     async function doScan() {
@@ -291,7 +367,12 @@
           method: 'POST', body: JSON.stringify(payload)
         }));
       } catch (e) {
-        toastError(errText(e));
+        const msg = errText(e);
+        toastError(msg);
+        // 扫描失败时不能停留在无解释的灰态：摘要行明确提示需重新扫描
+        preview = null;
+        summaryBase = '扫描失败：' + msg + '；请点击「扫描预览」重试';
+        renderRunState();
       } finally {
         byId('slcScan').disabled = false;
         byId('slcScan').textContent = '扫描预览';
@@ -299,14 +380,20 @@
     }
 
     async function doRun() {
-      if (!canRun(preview)) { toastError('请先扫描预览'); return; }
+      if (!preview) { toastError('请先扫描预览'); return; }
+      const journal = byId('slcIncludeJournal').checked;
+      const reason = runBlockReason(preview, journal);
+      if (reason) { toastError(reason); return; }
       const opts = optionsFromForm();
       const sum = summarize(preview);
-      const journal = opts.include_journal ? '，并包含整机 journal vacuum' : '';
+      const journalText = opts.include_journal ? '，并包含整机 journal vacuum' : '';
       const ok = await confirmDialog(
         '将清理 ' + sum.targets + ' 个目标，预计释放 ' + fmtBytes(sum.reclaimable_bytes)
-        + journal + '。删除的服务器日志不可恢复，确认执行？', '执行服务器日志清理');
+        + journalText + '。删除的服务器日志不可恢复，确认执行？', '执行服务器日志清理');
       if (!ok) return;
+      running = true;
+      busyLabel = '清理中…';
+      renderRunState();
       try {
         const result = await api('/api/logs/server-cleanup/run', {
           method: 'POST',
@@ -323,10 +410,16 @@
           + (s.truncated_files || 0) + ' 个，释放 '
           + fmtBytes((s.freed_bytes || 0) + (s.journal_freed_bytes || 0)));
         preview = null;
-        byId('slcRun').disabled = true;
-        byId('slcScan').click();
+        summaryBase = '正在刷新预览…';
+        busyLabel = '刷新预览…';
+        renderRunState();
+        await doScan();
       } catch (e) {
         toastError(errText(e));
+      } finally {
+        running = false;
+        busyLabel = '';
+        renderRunState();
       }
     }
 
@@ -354,10 +447,8 @@
     byId('slcScan').onclick = doScan;
     byId('slcRun').onclick = doRun;
     byId('slcSaveSettings').onclick = doSave;
-    byId('slcJournalConfirm').onchange = function () {
-      const on = byId('slcJournalConfirm').checked;
-      byId('slcRun').textContent = on ? '执行清理（含 journal）' : '执行清理';
-    };
+    byId('slcIncludeJournal').onchange = renderRunState;
+    byId('slcJournalConfirm').onchange = renderRunState;
     try {
       fillSettings(await api('/api/logs/server-cleanup/settings'));
       fillTargets(await api('/api/logs/server-cleanup/targets?project_id='
@@ -375,6 +466,7 @@
     summarize: summarize,
     renderTargetRows: renderTargetRows,
     journalImpactText: journalImpactText,
+    runBlockReason: runBlockReason,
     canRun: canRun
   };
 })();
