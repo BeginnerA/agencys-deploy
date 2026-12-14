@@ -183,11 +183,14 @@ def _probe_health_via_ssh(host: str, ssh_port: int, ssh_cfg: dict,
             )
         else:
             target = shlex.quote(f"http://127.0.0.1:{hp}/")
+            # -c 的脚本体整体交给 shlex.quote；hp 已 int() 收敛，这里再保证
+            # 脚本体在命令中始终是单个 shell 参数（不手工拼单引号）
+            tcp_payload = shlex.quote(f"exec 3<>/dev/tcp/127.0.0.1/{hp}")
             bodies.append(
                 f"N={qn}; T=$(date +%s%3N); C=$(curl -s -o /dev/null -m 3 -w '%{{http_code}}' {target} 2>/dev/null); "
                 f"E=$(date +%s%3N); "
                 f"if [ -n \"$C\" ] && [ \"$C\" != 000 ]; then echo \"$N|http_loose|$((E-T))|$C\"; "
-                f"else T2=$(date +%s%3N); timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/{hp}' 2>/dev/null "
+                f"else T2=$(date +%s%3N); timeout 2 bash -c {tcp_payload} 2>/dev/null "
                 f"&& E2=$(date +%s%3N) && echo \"$N|tcp|$((E2-T2))|1\" || echo \"$N|down|-1|0\"; fi"
             )
     cmd = " ".join(f"( {b} ) &" for b in bodies) + " wait"

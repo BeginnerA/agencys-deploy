@@ -105,9 +105,8 @@ def _journal_since(cursor: str, now: float = None) -> tuple:
 
 def _build_journal_cmd(unit: str, since_arg: str, max_lines: int) -> str:
     """单单元增量拉取；-n 限制条数（多行消息展开后由调用方全量入库）"""
-    # shlex.quote('@123') 会原样返回（@/数字均在安全字符集），这里显式单引号
-    # 包裹并对内嵌单引号转义，确保 --since 始终以引号形式出现在命令中
-    since_quoted = "'" + str(since_arg).replace("'", "'\\''") + "'"
+    # since_arg 正常为 @<epoch>，仍统一走 shlex.quote，避免手工拼单引号
+    since_quoted = shlex.quote(str(since_arg))
     return (f"journalctl -u {shlex.quote(unit)} "
             f"--since={since_quoted} -o json --no-pager "
             f"-n {int(max_lines)} 2>/dev/null")
@@ -178,6 +177,17 @@ def _split_marker_output(out: str, token: str, containers: list) -> dict:
         if current is not None:
             buf.append(line)
     return {c: ("".join(chunks[c]) if c in chunks else None) for c in containers}
+
+
+def _build_docker_logs_cmd(container: str, last_ts: str, max_lines: int) -> str:
+    """构造单容器增量拉取命令：时间戳与容器名统一走 shlex.quote。
+
+    last_ts 正常来自 log_scan_state（ISO 游标），容器名来自 docker ps 回传；
+    两者都不允许直接落进命令文本。max_lines 收敛为 int，防止异常配置注入。
+    """
+    since = shlex.quote(str(last_ts)) if last_ts else "5m"
+    return (f"docker logs --since {since} -t {shlex.quote(container)} "
+            f"2>&1 | tail -n {int(max_lines)}")
 
 
 class LogCollector:
@@ -432,16 +442,10 @@ class LogCollector:
                        for st in states_by_env.values()]
             valid = [c for c in cursors if c]
             last_ts = min(valid) if len(valid) == len(out_envs) else ""
-            safe_container = shlex.quote(container)
             # 截断用 tail（保留最新）而非 head（保留最旧）：增量窗口内超量时
             # head 会丢弃最新日志且游标推进越过它们（永久丢失）；tail 只丢弃
             # 窗口内较旧行，最新日志与游标连续性不受影响
-            if last_ts:
-                logs_cmd = (f"docker logs --since '{last_ts}' -t "
-                            f"{safe_container} 2>&1 | tail -n {self.max_lines}")
-            else:
-                logs_cmd = (f"docker logs --since 5m -t "
-                            f"{safe_container} 2>&1 | tail -n {self.max_lines}")
+            logs_cmd = _build_docker_logs_cmd(container, last_ts, self.max_lines)
             parts.append("echo " + shlex.quote(_marker(token, container)))
             parts.append(logs_cmd)
             metas.append((container, last_ts))
@@ -553,12 +557,8 @@ class LogCollector:
         st = states.get(container, {})
         last_ts = st.get("last_ts", "")
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        safe_container = shlex.quote(container)
         # 截断用 tail（保留最新）而非 head（保留最旧），原因见 _collect_server
-        if last_ts:
-            cmd = f"docker logs --since '{last_ts}' -t {safe_container} 2>&1 | tail -n {self.max_lines}"
-        else:
-            cmd = f"docker logs --since 5m -t {safe_container} 2>&1 | tail -n {self.max_lines}"
+        cmd = _build_docker_logs_cmd(container, last_ts, self.max_lines)
         try:
             out = self.ssh_func(host, port, ssh_cfg, cmd, timeout=30)
             with self._lock:

@@ -1,6 +1,7 @@
 """journalctl 采集纯函数：游标、命令构造、JSON → 时间戳前缀行"""
 import json
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -39,7 +40,8 @@ class JournalCmdTest(unittest.TestCase):
     def test_command_quotes_unit_and_limits_entries(self):
         cmd = _build_journal_cmd("hqb-auth", "@123", 500)
         self.assertIn("journalctl -u hqb-auth", cmd)
-        self.assertIn("--since='@123'", cmd)
+        # --since 的值是 @/数字（shlex 安全字符集），token 与加固前一致
+        self.assertIn("--since=@123", shlex.split(cmd))
         self.assertIn("-o json", cmd)
         self.assertIn("--no-pager", cmd)
         self.assertIn("-n 500", cmd)
@@ -157,7 +159,7 @@ class CollectorJournalTest(unittest.TestCase):
         self.assertEqual(len(self.ssh_calls), 1)
         cmd = self.ssh_calls[0]
         self.assertIn("journalctl -u auth", cmd)
-        self.assertIn("--since='@", cmd)
+        self.assertIn("--since=@", cmd)
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         path = os.path.join(self.log_dir, "collect", "prod", "auth",
                             f"{today}.log")
