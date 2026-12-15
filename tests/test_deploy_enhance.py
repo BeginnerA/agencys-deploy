@@ -533,6 +533,63 @@ class TestDeployEnhanceAPI(unittest.TestCase):
         self.assertIn("upstream", data)
         self.assertIn("downstream", data)
 
+    def _seed_prod_env(self):
+        return dbm.create_record(self.db_path, "environments", dict(
+            project_id=self.proj_id, name="prod", is_default=1,
+            registry="{}", nacos="{}", mysql_snailjob="{}", ssh="{}",
+            build="{}", deploy="{}", monitor_enabled=1))
+
+    def test_rollback_target_returns_previous_version(self):
+        """service_host_state 有回滚基线 → 返回上一版本供一键回滚填充"""
+        self._seed_prod_env()
+        dbm.upsert_host_state(self.db_path, self.proj_id, "prod", "auth",
+                              "10.0.0.1", "1.2.0", "1.1.0")
+        resp = self.client.get(
+            f"/api/services/{self.svc_id}/rollback-target"
+            f"?project_id={self.proj_id}&env=prod", headers=self.headers)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["previous_version"], "1.1.0")
+        self.assertEqual(data["current_version"], "1.2.0")
+
+    def test_rollback_target_empty_without_state(self):
+        """无发布缓存 → previous_version 空串（前端据此禁用快捷勾选）"""
+        self._seed_prod_env()
+        resp = self.client.get(
+            f"/api/services/{self.svc_id}/rollback-target?env=prod",
+            headers=self.headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["previous_version"], "")
+
+    def test_rollback_target_skips_host_without_baseline(self):
+        """较新主机无基线（刚扩容）不得遮蔽已有基线主机的上一版本"""
+        self._seed_prod_env()
+        dbm.upsert_host_state(self.db_path, self.proj_id, "prod", "auth",
+                              "10.0.0.1", "1.2.0", "1.1.0")
+        time.sleep(1)
+        dbm.upsert_host_state(self.db_path, self.proj_id, "prod", "auth",
+                              "10.0.0.2", "1.2.0", "")
+        resp = self.client.get(
+            f"/api/services/{self.svc_id}/rollback-target?env=prod",
+            headers=self.headers)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["previous_version"], "1.1.0")
+
+    def test_rollback_target_wrong_project(self):
+        """project_id 与服务归属不符 → 404（越权信息隐藏）"""
+        resp = self.client.get(
+            f"/api/services/{self.svc_id}/rollback-target"
+            "?project_id=999999&env=prod", headers=self.headers)
+        self.assertEqual(resp.status_code, 404)
+
+    def test_rollback_target_unknown_env(self):
+        """env 不属于该项目 → 404"""
+        self._seed_prod_env()
+        resp = self.client.get(
+            f"/api/services/{self.svc_id}/rollback-target?env=nope",
+            headers=self.headers)
+        self.assertEqual(resp.status_code, 404)
+
 
 class TestCanaryAutoAdvance(unittest.TestCase):
     """灰度分批逻辑测试（不实际 SSH，仅验证批次划分）"""

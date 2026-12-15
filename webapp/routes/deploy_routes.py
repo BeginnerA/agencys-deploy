@@ -147,6 +147,48 @@ def create_task():
     return jsonify({"id": task_id, "status": "pending"}), 201
 
 
+@deploy_bp.route("/services/<int:sid>/rollback-target", methods=["GET"])
+@require_auth
+def service_rollback_target(sid):
+    """回滚抽屉「上一个版本」快捷查询：只读 service_host_state 缓存，不触发 SSH
+
+    该缓存由各发布模式发布/回滚成功后统一回写（deploy.py:_record_host_state），
+    语义即「当前版本的前一版」，跨主机取最近一次带基线的状态变更，避免新加入且
+    尚无回滚基线的主机把整服务判成「无上一个版本」。无缓存时返回空串，前端据此
+    禁用快捷勾选并提示手动填写。"""
+    db_path = current_app.config["DB_PATH"]
+    rec = dbm.get_record(db_path, "services", sid)
+    if not rec:
+        return jsonify({"error": "服务不存在"}), 404
+    project_id = rec["project_id"]
+    qp = request.args.get("project_id")
+    if qp and str(qp) != str(project_id):
+        return jsonify({"error": "服务不属于该项目"}), 404
+    env = request.args.get("env", "")
+    if env:
+        if not dbm.get_env_by_name(db_path, project_id, env):
+            return jsonify({"error": "环境不存在"}), 404
+    else:
+        env_obj = dbm.get_default_env(db_path, project_id)
+        env = env_obj["name"] if env_obj else ""
+    rows = dbm.list_host_state(db_path, project_id, env, rec["name"]) if env else []
+    latest = None            # 全局最近一次状态变更（当前版本展示）
+    latest_with_prev = None  # 最近一次带非空回滚基线的主机（回滚目标来源）
+    for r in rows:
+        ts = r.get("updated_at") or 0
+        if latest is None or ts >= (latest.get("updated_at") or 0):
+            latest = r
+        if (r.get("previous_version") or "") and (
+                latest_with_prev is None
+                or ts >= (latest_with_prev.get("updated_at") or 0)):
+            latest_with_prev = r
+    return jsonify({
+        "env": env,
+        "current_version": (latest or {}).get("current_version") or "",
+        "previous_version": (latest_with_prev or {}).get("previous_version") or "",
+    })
+
+
 @deploy_bp.route("/tasks")
 @require_auth
 def list_tasks():

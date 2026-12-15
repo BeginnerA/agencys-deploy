@@ -258,6 +258,7 @@
         <div class="field"><label>环境</label>
           <select id="dpEnv">${envs.map(e => `<option ${e.name === state.currentEnv ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
         <div class="field"><label>回滚目标版本</label><input id="dpPrevVersion" placeholder="${isStaticSvc ? '必填，日期版本号如 20261011（backup 历代包）' : '必填，回滚到的版本'}"></div>
+        <div class="field check full" style="margin-top:-6px"><label style="display:flex;align-items:center;gap:6px;margin:0"><input type="checkbox" id="dpPrevQuick"> 回滚上一个版本<span id="dpPrevQuickHint" class="weak num" style="font-size:11px"></span></label></div>
       </div>
       <div style="display:flex;gap:10px;margin-top:20px">
         <button class="btn primary flex-1" id="dpSubmit">确认回滚</button>
@@ -291,6 +292,36 @@
           project_id: pid, type: 'project', ref_id: sid, env, version: '', previous_version,
           rollback: true, auto_version: false, skip_build: false, force_window: forceWindow})});
       };
+      // 「回滚上一个版本」快捷勾选：从 service_host_state 回滚基线一键填充目标版本
+      const quick = document.getElementById('dpPrevQuick');
+      const quickHint = document.getElementById('dpPrevQuickHint');
+      const prevInp = document.getElementById('dpPrevVersion');
+      const envSel = document.getElementById('dpEnv');
+      let quickPrev = '';
+      const applyQuick = () => {
+        if (quick.checked){
+          if (!quickPrev){ quick.checked = false; toastError('未记录到上一个版本，请手动填写回滚目标版本'); return; }
+          prevInp.value = quickPrev; prevInp.disabled = true;
+        } else { prevInp.disabled = false; }
+      };
+      const refreshQuickPrev = async () => {
+        quickPrev = '';
+        if (quickHint) quickHint.textContent = '（查询中…）';
+        try{
+          const r = await api(`/api/services/${sid}/rollback-target?project_id=${pid}&env=${encodeURIComponent(envSel.value)}`);
+          quickPrev = (r && r.previous_version) || '';
+        }catch(e){ quickPrev = ''; }
+        if (!quick.isConnected) return; // 抽屉已关闭/路由切换，丢弃在途响应
+        quick.disabled = !quickPrev;
+        if (quickHint) quickHint.textContent = quickPrev ? `（${quickPrev}）` : '（暂无上一个版本）';
+        if (quick.checked){
+          if (quickPrev){ prevInp.value = quickPrev; prevInp.disabled = true; }
+          else { quick.checked = false; prevInp.disabled = false; }
+        }
+      };
+      quick.onchange = applyQuick;
+      envSel.onchange = refreshQuickPrev;
+      refreshQuickPrev();
       document.getElementById('dpSubmit').onclick = async () => {
         try{
           const resp = await doRollback(false);
