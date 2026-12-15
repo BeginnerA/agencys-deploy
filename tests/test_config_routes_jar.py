@@ -77,6 +77,16 @@ class JarConfigRoutesTest(unittest.TestCase):
         self.assertEqual(data["unit_name"], "auth3")  # 未配置 unit_name 时回退服务名
         self.assertIn("CURRENT/app.jar", data["content"])
 
+    def test_单元预览对非法派生名返回400中文原因(self):
+        r = self._create(name="auth$(touch /tmp/p)")
+        self.assertEqual(r.status_code, 201, r.get_data(as_text=True))
+        sid = r.get_json()["id"]
+        r = self.c.get(f"/api/projects/{self.pid}/services/{sid}/unit",
+                       headers=self.h)
+        self.assertEqual(r.status_code, 400, r.get_data(as_text=True))
+        self.assertIn("派生单元名", r.get_json()["error"])
+        self.assertIn("不符合 systemd 单元字符集", r.get_json()["error"])
+
     def test_unit_onboard_writes_audit(self):
         """管理员逐次接入：调用 unit 写入并对每个主机留审计（SSH 全桩）"""
         r = self._create(name="auth4")

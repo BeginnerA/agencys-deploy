@@ -112,7 +112,14 @@ def context_filename(context: str) -> str:
 
 
 def derive_war_unit(cfg: dict, service: str) -> str:
-    return cfg["unit_name"] or f"smartops-{service}-war"
+    """WAR 单元派生出口：显式 unit_name 优先，否则 smartops-<svc>-war。
+
+    直接调用本函数的 war 消费点也经过同一形状守卫；smartops-<svc>-war
+    在 svc 为既有 ASCII 名称时原样通过，不改变合法单元名。
+    """
+    from .process_config import ensure_derived_unit_name
+    return ensure_derived_unit_name(
+        cfg["unit_name"] or f"smartops-{service}-war")
 
 
 def _has_control(value: str) -> bool:

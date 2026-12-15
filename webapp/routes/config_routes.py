@@ -891,13 +891,25 @@ def _unit_target(rec) -> tuple:
     return unit, service_unit.render_unit(cfg, unit, mode)
 
 
+def _unit_target_or_err(rec) -> tuple:
+    """预览/接入/主机视图共用：非法派生单元返回 400 中文原因，不落 500。"""
+    from deploy_strategies.process_config import InvalidDerivedUnitName
+    try:
+        unit, content = _unit_target(rec)
+    except InvalidDerivedUnitName as exc:
+        return None, None, _err(str(exc), 400)
+    return unit, content, None
+
+
 @config_bp.route("/projects/<int:pid>/services/<int:sid>/unit", methods=["GET"])
 @require_auth
 def preview_service_unit(pid, sid):
     rec, err = _process_service_or_404(pid, sid)
     if err:
         return err
-    unit, content = _unit_target(rec)
+    unit, content, err = _unit_target_or_err(rec)
+    if err:
+        return err
     return _ok({"unit_name": unit, "content": content})
 
 
@@ -923,7 +935,9 @@ def onboard_service_unit(pid, sid):
         return _err("环境未绑定服务器")
     cfg = parse_runtime_config(rec.get("runtime_config"),
                                rec.get("deploy_mode") or "jar_service")
-    unit, content = _unit_target(rec)
+    unit, content, err = _unit_target_or_err(rec)
+    if err:
+        return err
     done, failed = [], []
     for srv in servers:
         ssh_cfg = deploy_mod.merge_server_ssh(env_obj.get("ssh") or {}, srv)
@@ -985,7 +999,9 @@ def service_hosts(pid, sid):
     if not env_obj:
         return _err("目标环境不存在", 404)
     env_name = env_obj["name"]
-    unit = _unit_target(rec)[0]
+    unit, _, err = _unit_target_or_err(rec)
+    if err:
+        return err
     db_rows = {r["host"]: r for r in
                dbm.list_host_state(db_path, pid, env_name, rec["name"])}
     live_rows = {}

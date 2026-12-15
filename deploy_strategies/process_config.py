@@ -10,7 +10,28 @@ import json
 import re
 
 _UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]+$")
+_DERIVED_UNIT_RE = re.compile(r"[A-Za-z0-9_.@-]+")
 _PYVER_RE = re.compile(r"^\d+\.\d+$")
+
+
+class InvalidDerivedUnitName(ValueError):
+    """派生出的 systemd 单元名不符合字符集；不静默替换为 app 或其他名字。"""
+
+
+def ensure_derived_unit_name(unit) -> str:
+    """单点形状守卫：所有自动派生的 unit 名从这里返回。
+
+    systemd 单元名会进入 systemctl/journalctl 命令与 /etc/systemd/system
+    路径；服务名可含中文或 shell 元字符，派生出口必须拒绝，而不是把
+    非法值继续传给下游。显式 unit_name 的既有校验保持原处不变。
+    """
+    text = str(unit)
+    if not text or not _DERIVED_UNIT_RE.fullmatch(text):
+        shown = text if len(text) <= 80 else text[:77] + "..."
+        raise InvalidDerivedUnitName(
+            f"派生单元名 {shown!r} 不符合 systemd 单元字符集；"
+            f"只允许字母、数字与 _ . @ -（请在 runtime_config.unit_name 显式配置）")
+    return text
 
 PROCESS_MODES = ("jar_service", "go_binary", "rust_binary",
                  "node_process", "python_process")
@@ -229,6 +250,8 @@ def derive_unit_name(runtime_config, image_name: str = "",
     cfg = _as_dict(runtime_config)
     if deploy_mode == "war_tomcat":
         from .tomcat_config import derive_war_unit, parse_war_config
+        # derive_war_unit 本身也走同一个守卫，覆盖直接调用它的 war 消费点。
         return derive_war_unit(parse_war_config(cfg),
                                image_name or service_name or "app")
-    return str(cfg.get("unit_name") or image_name or service_name or "app")
+    return ensure_derived_unit_name(
+        cfg.get("unit_name") or image_name or service_name or "app")

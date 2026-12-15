@@ -310,6 +310,18 @@ def _quote(path):
     return shlex.quote(str(path))
 
 
+def _dq_escape(value) -> str:
+    """转义双引号内的 shell 元字符，供必须保留双引号文本的场景使用。
+
+    ``shlex.quote`` 产出单引号词，不能直接拼进 ``echo "UNIT|...`` 的
+    双引号文本；这里只做双引号上下文转义。合法 unit 名（字母、数字、
+    _ . @ -）逐字不变，token 序列与加固前一致。
+    """
+    text = str(value)
+    return (text.replace("\\", "\\\\").replace('"', '\\"')
+            .replace("$", "\\$").replace("`", "\\`"))
+
+
 def build_host_dir_scan_cmd(roots: list, now_ts: int) -> str:
     """只读扫描：realpath 校验 + find -P -xdev -type f，输出 ROOT/FILE/ERR 行"""
     parts = []
@@ -440,7 +452,12 @@ def build_host_dir_cleanup_cmd(root: str, retention_days: int, max_mb: int,
         f'{{ echo "ERR|$r|realpath 校验失败"; exit 0; }}; '
         f'echo "ROOT|$r|$rp|ok"; '
         f'TMPL=$(mktemp 2>/dev/null) || {{ echo "ERR|$r|mktemp 失败"; exit 0; }}; '
-        f'find -P "$rp" -xdev -type f -printf \'%T@|%s|%p\\n\' 2>/dev/null > "$TMPL"; '
+        f'unsafe=$(find -P "$rp" -xdev -type f '
+        f"\\( -path '*|*' -o -path '*[[:cntrl:]]*' \\) "
+        f"-printf 'x' 2>/dev/null | wc -c); "
+        f'echo "UNSAFE|$unsafe"; '
+        f'find -P "$rp" -xdev -type f ! -path \'*|*\' '
+        f'! -path \'*[[:cntrl:]]*\' -printf \'%T@|%s|%p\\n\' 2>/dev/null > "$TMPL"; '
         + awk +
         ' > "$TMPL.act"; cat "$TMPL.act"; '
         'deleted=0; truncated=0; freed=0; '
@@ -458,7 +475,7 @@ def build_host_dir_cleanup_cmd(root: str, retention_days: int, max_mb: int,
 
 def parse_host_dir_cleanup(raw: str) -> dict:
     result = {"deleted_files": 0, "truncated_files": 0, "freed_bytes": 0,
-              "errors": [], "actions": [], "done": False}
+              "errors": [], "warnings": [], "actions": [], "done": False}
     for line in (raw or "").splitlines():
         line = line.rstrip("\r")
         if not line:
@@ -468,6 +485,11 @@ def parse_host_dir_cleanup(raw: str) -> dict:
             result["errors"].append({"path": parts[1] if len(parts) > 1 else "",
                                      "message": parts[2] if len(parts) > 2
                                      else "未知错误"})
+        elif line.startswith("UNSAFE|"):
+            skipped = _int(line.split("|", 1)[1])
+            if skipped > 0:
+                result["warnings"].append(
+                    f"跳过 {skipped} 个含竖线或控制字符的文件名，未参与清理")
         elif line.startswith("ACT|"):
             parts = line.split("|", 3)
             if len(parts) == 4:
@@ -692,8 +714,8 @@ def parse_size(value) -> int:
 
 def build_journal_scan_cmd(units: list) -> str:
     unit_echo = " ".join(
-        f'echo "UNIT|{u}|$(systemctl is-active --quiet {_quote(u)} '
-        f'&& echo active || echo inactive)";' for u in units)
+        f'echo "UNIT|{_dq_escape(u)}|$(systemctl is-active --quiet '
+        f'{_quote(u)} && echo active || echo inactive)";' for u in units)
     return (
         f'echo "USAGE|$(journalctl --disk-usage 2>&1)"; '
         f'echo "BOOT|$(journalctl --list-boots --no-pager 2>/dev/null '
@@ -1722,6 +1744,7 @@ def _execute_one_host(host_info, scanned_host, settings, options, ssh_exec, now,
                             "truncated_files": parsed["truncated_files"],
                             "freed_bytes": parsed["freed_bytes"],
                             "errors": parsed["errors"],
+                            "warnings": parsed["warnings"],
                             "status": status})
             elif t["type"] == "container":
                 raw = _exec(
